@@ -442,9 +442,9 @@ class BotExecutor(HumanMixin, Bot):
 
     def _open_bank(self) -> bool:
         # Dec 2026: the right-click went in while the character still walked ("almost at
-        # the bank: going on"): the banker had slid away -> a "Walk here" menu, 1-2 wasted
-        # menus per trip. Now: stand still, and check the banker is under the mouse.
-        self.settle_if_walked()
+        # the bank: going on"): the banker had slid away -> a "Walk here" menu. Now the aim
+        # is checked again when the mouse is on the banker (aim_click) - no waiting.
+        self._walked_at = 0
         for i in range(4):
             if self.terminate:
                 return False
@@ -468,7 +468,7 @@ class BotExecutor(HumanMixin, Bot):
                 continue
             end = time.time() + 10  # it walks to the banker first
             while time.time() < end and not self.terminate:
-                time.sleep(0.4)
+                time.sleep(random.uniform(0.15, 0.25))
                 if self.bank.is_open:
                     self.log.info("Bank open")
                     return True
@@ -536,24 +536,44 @@ class BotExecutor(HumanMixin, Bot):
         self.log.debug(f"Deposit: {clicks} click(s) in {time.time() - t0:.1f}s")
         return clicks
 
+    def _deposit_logs(self) -> int:
+        """Igor's way (Dec 2026): quantity on "All" (checked once per run), click a log,
+        wait until the logs are gone from the inventory. Returns the clicks (0-3)."""
+        if not getattr(self, "_qty_all_done", False):
+            try:
+                self.bank.set_quantity_setting("All")
+                self._qty_all_done = True
+                time.sleep(random.uniform(0.15, 0.3))
+            except Exception:
+                self.log.debug("couldn't set the bank quantity to All", exc_info=True)
+        name = self.cfg.log_type.name
+        t0 = time.time()
+        for clicks in range(3):
+            logs = self.client.get_inv_items([name], min_confidence=0.9, verify_tab=False)
+            if not logs:
+                self.log.debug(f"Deposit: {clicks} click(s) in {time.time() - t0:.1f}s")
+                return clicks
+            self.click_inv(random.choice(logs[:4]))
+            end = time.time() + 2.5
+            while time.time() < end and not self.terminate:
+                time.sleep(random.uniform(0.1, 0.16))
+                if not self.client.get_inv_items([name], min_confidence=0.9, verify_tab=False):
+                    self.log.debug(f"Deposit: {clicks + 1} click(s) in {time.time() - t0:.1f}s")
+                    return clicks + 1
+        self.log.warning("Logs still in the inventory after 3 deposit clicks")
+        return 3
+
     def bank_logs(self):
-        """Open the bank on a banker, deposit all but the keep items, leave it open (the
-        walk back closes it)."""
+        """Open the bank on a banker, deposit the logs, close the bank."""
         self.log.info("Banking logs...")
         try:
             n_logs = len(self.client.get_inv_items([self.cfg.log_type.name], min_confidence=0.9))
         except Exception:
             n_logs = 0
-        # the keep items' slots (axe, tinderbox): read now, in the normal inventory
-        try:
-            keep = self.client.get_inv_items(list(self.cfg.keep_items.value), min_confidence=0.9)
-        except Exception:
-            keep = []
-        keep_slots = {self.inv_slot(k).bounding_box[:2] for k in keep}
         if not self._open_bank():
             self.log.warning("Couldn't open the bank")
             return False
-        self._deposit_all_but_keep(keep_slots)
+        self._deposit_logs()
         left = 0
         try:
             left = len(self.client.get_inv_items([self.cfg.log_type.name], min_confidence=0.9, verify_tab=False))
@@ -562,9 +582,11 @@ class BotExecutor(HumanMixin, Bot):
         if n_logs:
             self.count("banked", max(0, n_logs - left))
         self.log.info(f"Banked {max(0, n_logs - left)} logs")
+        if left:
+            self.log.warning(f"{left} log(s) left in the inventory after banking")
         self._last_used = None
         self._close_bank()
-        return left == 0
+        return True
 
     def _close_bank(self) -> None:
         """Close the bank window if it is open (it covers the tile panel and the trees:
@@ -586,7 +608,9 @@ class BotExecutor(HumanMixin, Bot):
                     keyboard.press_and_release("esc")
                 else:
                     self.minimap_step(1, label="Closing the bank")
-                time.sleep(random.uniform(0.6, 1.0))
+                end = time.time() + 1.2
+                while time.time() < end and bank.is_open:
+                    time.sleep(0.12)
             except Exception:
                 self.log.debug(f"bank close ({step}) failed", exc_info=True)
         if bank.is_open:
@@ -725,10 +749,15 @@ class BotExecutor(HumanMixin, Bot):
         x1, y1 = max(0, bx1 - margin), max(0, by1 - margin)
         x2, y2 = min(sc.width, bx2 + margin), min(sc.height, by2 + margin)
         try:
-            m = tools.find_color_box(sc.crop((x1, y1, x2, y2)), color.value, tol=40)
+            m = tools.find_color_box(sc.crop((x1, y1, x2, y2)), color.value, tol=40).transform(x1, y1)
         except ValueError:
             return None
-        return m.transform(x1, y1)
+        # a much shifted box is a neighbouring tree whose outline reaches into the window
+        # (seen: aim jumped 95 px): keep aiming at our tree then
+        (ax, ay), (bx, by) = target.get_center(), m.get_center()
+        if math.hypot(ax - bx, ay - by) > 30:
+            return target
+        return m
 
     def _instant_click(self, target: MatchResult, color=None) -> bool:
         """Click the tree without reading its mouse-over first, then check that chopping
