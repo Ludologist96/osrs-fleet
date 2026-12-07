@@ -127,7 +127,13 @@ cmd_forget() {   # slot : log out for good and wipe what ties this slot to old a
 }
 
 install_firefox() {
-    command -v firefox >/dev/null && ! [ -L "$(command -v firefox)" -a "$(readlink -f "$(command -v firefox)")" = /usr/bin/snap ] && return 0
+    # Ubuntu's own "firefox" package is only a wrapper that starts the snap: that one
+    # doesn't count (it can't hand the Jagex login link back to the launcher).
+    if command -v firefox >/dev/null && ! dpkg-query -W -f='${Version}' firefox 2>/dev/null | grep -q snap \
+       && ! { [ "$(head -c2 "$(readlink -f "$(command -v firefox)")")" = '#!' ] \
+              && grep -qs snap "$(readlink -f "$(command -v firefox)")"; }; then
+        return 0
+    fi
     echo "Installing Firefox (from Mozilla, not the snap) ..."
     export DEBIAN_FRONTEND=noninteractive
     install -d -m 0755 /etc/apt/keyrings
@@ -135,7 +141,7 @@ install_firefox() {
     echo "deb [signed-by=/etc/apt/keyrings/packages.mozilla.org.asc] https://packages.mozilla.org/apt mozilla main" \
         > /etc/apt/sources.list.d/mozilla.list
     printf 'Package: *\nPin: origin packages.mozilla.org\nPin-Priority: 1000\n' > /etc/apt/preferences.d/mozilla
-    apt-get update -qq && apt-get install -y -qq firefox >/dev/null
+    apt-get update -qq && apt-get install -y -qq --allow-downgrades firefox >/dev/null
 }
 
 cmd_browser() {   # slot [url] : Firefox on slot N's screen, as botN = through slot N's proxy
@@ -157,6 +163,164 @@ cmd_browser_close() {   # slot
     need_root browser-close "$@"
     systemctl stop "osrs-browser-${1:?slot number}.service" 2>/dev/null || true
     echo "Browser closed."
+}
+
+# ---------------------------------------------------------------- Jagex login inside the VM
+# Igor (Dec 2026): log accounts in without Windows and without the home IP. The official
+# Jagex Launcher for Linux (Electron AppImage, July 2026) runs on slot N's screen as botN,
+# so all its traffic goes through slot N's proxy (kill switch). After "Play" the launcher
+# starts RuneLite with the login in JX_* environment variables; we read them from that
+# process (root can read /proc/PID/environ), write slot N's credentials.properties, close
+# the launcher (its RuneLite too, before it reaches the game) and start the slot's own
+# RuneLite again.
+JAGEX_DIR=/opt/osrs/jagex-launcher
+JAGEX_FEED=https://rs-launcher-updates.runescape.com/production
+
+install_jagex_launcher() {   # slot (downloads through that slot's proxy)
+    local n=$1 ver have tmp
+    if ! dpkg -s libnss3 libgtk-3-0t64 libgbm1 libasound2t64 xdg-utils >/dev/null 2>&1; then
+        echo "Installing libraries for the Jagex Launcher ..."
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -qq
+        apt-get install -y -qq libnss3 libatk1.0-0t64 libatk-bridge2.0-0t64 libgtk-3-0t64 libgbm1 \
+            libasound2t64 libxss1 libxshmfence1 libdrm2 libcups2t64 libsecret-1-0 libnotify4 \
+            xdg-utils >/dev/null
+    fi
+    ver=$(runuser -u "bot$n" -- curl -fsSL --connect-timeout 15 --max-time 40 "$JAGEX_FEED/latest-linux.yml" \
+          | sed -n 's/^version: *//p' | head -1 || true)
+    have=$(cat "$JAGEX_DIR/.version" 2>/dev/null || true)
+    if [ -z "$ver" ]; then
+        [ -x "$JAGEX_DIR/AppRun" ] && { echo "Update check failed - using launcher $have"; return 0; }
+        echo "Can't reach Jagex's download server through slot $n's proxy." >&2; return 1
+    fi
+    [ "$ver" = "$have" ] && [ -x "$JAGEX_DIR/AppRun" ] && return 0
+    echo "Downloading Jagex Launcher $ver (through slot $n's proxy) ..."
+    tmp=$(runuser -u "bot$n" -- mktemp -d)
+    runuser -u "bot$n" -- curl -fsSL --connect-timeout 15 --max-time 900 -o "$tmp/jl.AppImage" \
+        "$JAGEX_FEED/linux/x64/releases/$ver/jagex-launcher-beta-linux-x86_64.AppImage"
+    chmod +x "$tmp/jl.AppImage"
+    (cd "$tmp" && ./jl.AppImage --appimage-extract >/dev/null)
+    rm -rf "$JAGEX_DIR.new"; mv "$tmp/squashfs-root" "$JAGEX_DIR.new"
+    echo "$ver" > "$JAGEX_DIR.new/.version"
+    chmod -R a+rX "$JAGEX_DIR.new"
+    rm -rf "$JAGEX_DIR"; mv "$JAGEX_DIR.new" "$JAGEX_DIR"; rm -rf "$tmp"
+    echo "Jagex Launcher $ver installed."
+}
+
+jx_env_of_slot() {   # slot -> prints the JX_* lines of the first botN process that has them
+    local uid pid e
+    uid=$(id -u "bot$1")
+    for pid in $(pgrep -u "$uid" 2>/dev/null || true); do
+        e=$( { tr '\0' '\n' < "/proc/$pid/environ"; } 2>/dev/null ) || continue
+        if grep -q '^JX_CHARACTER_ID=.' <<<"$e"; then
+            grep -E '^JX_[A-Z_]+=' <<<"$e"; return 0
+        fi
+    done
+    return 1
+}
+
+jagex_close() {   # slot
+    systemctl stop "osrs-jagex-$1.service" 2>/dev/null || true
+    systemctl reset-failed "osrs-jagex-$1.service" 2>/dev/null || true
+    # the launcher opens the login page / the OSRS website in Firefox: a window behind
+    # RuneLite that the bots' alt-tab clicks could land on. Not the account-making browser.
+    if ! systemctl is-active -q "osrs-browser-$1.service"; then
+        pkill -u "bot$1" firefox 2>/dev/null || true; sleep 2
+        pkill -KILL -u "bot$1" firefox 2>/dev/null || true
+    fi
+    # RuneLite.AppImage unpacks itself under /tmp: leave no copies behind
+    rm -rf /tmp/appimage_extracted_* 2>/dev/null || true
+}
+
+jagex_register() {   # slot : the browser hands the finished login back to the launcher
+    # (Linux launcher: login runs in the system browser, which then opens a custom
+    # URL scheme from the launcher's .desktop file)
+    local n=$1 home="/home/bot$1" df mimes m
+    df="$JAGEX_DIR/jagex-launcher.desktop"
+    [ -f "$df" ] || { echo "No .desktop file in the launcher - scheme not registered" >&2; return 0; }
+    install -d -o "bot$n" -g "bot$n" "$home/.local" "$home/.local/share" "$home/.local/share/applications"
+    sed -E "s|^Exec=.*|Exec=env APPIMAGE_EXTRACT_AND_RUN=1 $JAGEX_DIR/AppRun --no-sandbox --disable-gpu --password-store=basic %U|" \
+        "$df" > "$home/.local/share/applications/jagex-launcher.desktop"
+    chown "bot$n:bot$n" "$home/.local/share/applications/jagex-launcher.desktop"
+    mimes=$(sed -n 's/^MimeType=//p' "$df" | tr ';' '\n' | grep '^x-scheme-handler/' || true)
+    mimes=$(printf '%s\n' $mimes x-scheme-handler/jagex x-scheme-handler/rshub | sort -u)
+    # The snap Firefox can't hand a custom link to another program (no portal in the VM):
+    # the login finished but never reached the launcher. Use Mozilla's own Firefox instead.
+    install_firefox
+    if [ -f /usr/share/applications/firefox.desktop ]; then
+        runuser -u "bot$n" -- env HOME="$home" xdg-settings set default-web-browser firefox.desktop 2>/dev/null || true
+        for m in x-scheme-handler/http x-scheme-handler/https text/html; do
+            runuser -u "bot$n" -- env HOME="$home" xdg-mime default firefox.desktop "$m" || true
+        done
+    fi
+    echo "Browser for the login: $(runuser -u "bot$n" -- env HOME="$home" xdg-settings get default-web-browser 2>/dev/null || echo '?') ($(readlink -f "$(command -v firefox)" 2>/dev/null))"
+    for m in $mimes; do
+        runuser -u "bot$n" -- env HOME="$home" xdg-mime default jagex-launcher.desktop "$m" || true
+    done
+    runuser -u "bot$n" -- update-desktop-database "$home/.local/share/applications" 2>/dev/null || true
+    echo "Login link types for the launcher: $(echo $mimes)"
+}
+
+cmd_jagex_login() {   # slot [minutes] : open the launcher, wait for "Play", save the login
+    need_root jagex-login "$@"
+    local n=${1:?slot number} mins=${2:-20} cred env keys old t0 name
+    if [ ! -e "/etc/osrs/proxy/slot$n.on" ]; then
+        echo "Slot $n has no proxy - not logging in there (it would use the home IP)." >&2; exit 1
+    fi
+    install_jagex_launcher "$n"
+    jagex_register "$n"
+    cred="/home/bot$n/.runelite/credentials.properties"
+    old=$(ls /home/bot*/.runelite/credentials.properties 2>/dev/null | grep -v "^$cred$" | head -1 || true)
+    [ -n "$old" ] && echo "Login file keys on another slot: $(grep -oE '^[A-Z_]+' "$old" | tr '\n' ' ')"
+    echo "Stopping slot $n's RuneLite while the launcher is open."
+    systemctl stop "osrs-client@$n.service"
+    jagex_close "$n"
+    systemd-run --unit="osrs-jagex-$n" --uid="bot$n" --gid="bot$n" \
+        --setenv=DISPLAY=":$n" --setenv=APPIMAGE_EXTRACT_AND_RUN=1 --setenv=MALLOC_ARENA_MAX=2 \
+        "$JAGEX_DIR/AppRun" --no-sandbox --disable-gpu --password-store=basic >/dev/null
+    echo "Jagex Launcher open on slot $n's screen. Log in, choose the character, press Play."
+    t0=$(date +%s)
+    while [ $(( $(date +%s) - t0 )) -lt $(( mins * 60 )) ]; do
+        if env=$(jx_env_of_slot "$n"); then
+            install -d -o "bot$n" -g "bot$n" "/home/bot$n/.runelite"
+            { echo "#Do not share this file with anyone"; echo "#$(date)"; echo "$env"; } > "$cred.new"
+            chown "bot$n:bot$n" "$cred.new"; chmod 600 "$cred.new"; mv "$cred.new" "$cred"
+            keys=$(grep -oE '^[A-Z_]+' "$cred" | tr '\n' ' ')
+            name=$(sed -n 's/^JX_DISPLAY_NAME=//p' "$cred")
+            jagex_close "$n"
+            echo "LOGIN SAVED for ${name:-?} (keys: $keys). Starting slot $n's RuneLite."
+            systemctl start "osrs-client@$n.service"
+            return 0
+        fi
+        if ! systemctl is-active -q "osrs-jagex-$n.service"; then
+            echo "The launcher was closed before Play - no login saved."; break
+        fi
+        sleep 1
+    done
+    jagex_close "$n"
+    echo "NO LOGIN SAVED. Starting slot $n's RuneLite again (old login, if any)."
+    systemctl start "osrs-client@$n.service"
+    return 1
+}
+
+cmd_jagex_close() {   # slot : give up (the waiting job notices and starts RuneLite again)
+    need_root jagex-close "$@"
+    local n=${1:?slot number}
+    jagex_close "$n"
+    # a login job still downloading / waiting: stop it too, then give the slot its RuneLite back
+    systemctl stop "osrs-jagexw-$n-*.service" 2>/dev/null || true
+    systemctl start "osrs-client@$n.service" 2>/dev/null || true
+    echo "Launcher closed."
+}
+
+cmd_type() {   # slot [key] : type stdin's text on slot N's screen (any characters - noVNC drops Shift)
+    need_root type "$@"
+    local n=${1:?slot number}
+    if [ -n "${2:-}" ]; then
+        DISPLAY=":$n" xdotool key --clearmodifiers "$2"
+    else
+        DISPLAY=":$n" xdotool type --clearmodifiers --delay 70 --file -
+    fi
 }
 
 cmd_copy_settings() {   # from to|all
@@ -259,6 +423,10 @@ fleetctl - manage the OSRS fleet ($SLOTS slots)
   fleetctl creds <N> [file]             give slot N the Jagex login saved by RuneLite
   fleetctl forget <N>                   remove slot N's login + game id (random.dat, cache)
   fleetctl browser <N> [url]            Firefox on slot N's screen through slot N's proxy (make accounts there)
+  fleetctl jagex-login <N> [minutes]    Jagex Launcher (Linux) on slot N's screen through its proxy;
+                                        after Play, slot N gets that login (no Windows, no home IP)
+  fleetctl jagex-close <N>              close that launcher
+  fleetctl type <N> [key] < text        type text (or press a key) on slot N's screen
   fleetctl proxy set <N> <url>          slot N goes out through its own proxy (socks5://login:pass@host:port)
   fleetctl proxy off <N> | show | test <N>   home IP again / list / which IP the slot has
                                         on Windows (credentials.properties)
@@ -282,6 +450,10 @@ case "${1:-help}" in
     forget) shift; cmd_forget "$@" ;;
     browser) shift; cmd_browser "$@" ;;
     browser-close) shift; cmd_browser_close "$@" ;;
+    jagex-login) shift; cmd_jagex_login "$@" ;;
+    jagex-close) shift; cmd_jagex_close "$@" ;;
+    jagex-register) shift; need_root jagex-register "$@"; jagex_register "${1:?slot}" ;;
+    type) shift; cmd_type "$@" ;;
     copy-settings) shift; cmd_copy_settings "$@" ;;
     logs) shift; cmd_logs "$@" ;;
     slots) shift; cmd_slots "$@" ;;

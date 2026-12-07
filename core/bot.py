@@ -237,10 +237,10 @@ class Bot:
         except Exception:
             self.log.warning("Couldn't set the top-down camera", exc_info=True)
 
-    def _open_inventory(self):
+    def _open_inventory(self, force: bool = False):
         from core.osrs_client import ToolplaneTab
         try:
-            self.client.click_toolplane(ToolplaneTab.INVENTORY)
+            self.client.click_toolplane(ToolplaneTab.INVENTORY, force=force)
         except Exception:
             self.log.warning("Couldn't open the inventory tab", exc_info=True)
 

@@ -169,6 +169,8 @@ ACTIONS = {
     # Firefox on slot N's screen, through slot N's proxy (only if it has one) - make accounts there.
     "browser": lambda n: ["/opt/osrs/bin/fleetctl", "browser", str(n), "https://www.runescape.com/"],
     "browser-close": lambda n: ["/opt/osrs/bin/fleetctl", "browser-close", str(n)],
+    "jagex-close": lambda n: ["/opt/osrs/bin/fleetctl", "jagex-close", str(n)],
+    "jagex-register": lambda n: ["/opt/osrs/bin/fleetctl", "jagex-register", str(n)],
 }
 
 
@@ -509,6 +511,30 @@ class Handler(BaseHTTPRequestHandler):
         if action == "stop-bot":
             LAUNCHER.stop([n])  # so the launcher doesn't restart it
             return self._json({"ok": stop_bot(n)})
+        if action == "jagex-login":
+            # Jagex Launcher (Linux) on slot N's screen through its proxy; after Play the slot
+            # gets that login. Runs in the background; its log: /api/journal/<unit>.
+            LAUNCHER.stop([n])  # no bot/launch run fighting over the slot meanwhile
+            unit = f"osrs-jagexw-{n}-{int(time.time())}"
+            res = subprocess.run(["systemd-run", "--no-block", f"--unit={unit}",
+                                  "/opt/osrs/bin/fleetctl", "jagex-login", str(n)],
+                                 capture_output=True, text=True)
+            return self._json({"ok": res.returncode == 0, "unit": unit, "error": res.stderr.strip()})
+        if action == "type":
+            # {"text": "..."} types it on slot N's screen (where the cursor is); {"key": "Return"}
+            # presses one key. For the Jagex login: noVNC doesn't pass Shift (@, capitals).
+            b = self._body()
+            if b.get("key"):
+                if not re.fullmatch(r"[A-Za-z0-9_+]{1,30}", str(b["key"])):
+                    return self._json({"ok": False, "error": "bad key"}, 400)
+                cmd, inp = ["/opt/osrs/bin/fleetctl", "type", str(n), str(b["key"])], None
+            else:
+                text = str(b.get("text") or "")
+                if not text or len(text) > 200 or "\n" in text:
+                    return self._json({"ok": False, "error": "text: 1-200 characters, one line"}, 400)
+                cmd, inp = ["/opt/osrs/bin/fleetctl", "type", str(n)], text
+            res = subprocess.run(cmd, input=inp, capture_output=True, text=True, timeout=60)
+            return self._json({"ok": res.returncode == 0, "error": res.stderr.strip()})
         if action not in ACTIONS:
             return self._json({"ok": False, "error": "unknown action"}, 400)
         res = subprocess.run(ACTIONS[action](n), capture_output=True, text=True)

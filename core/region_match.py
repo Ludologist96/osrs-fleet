@@ -262,11 +262,13 @@ class ShapeResult(RegionMixin):
 
     def contains(self, x: int, y: int) -> bool:
         """Ray‑casting point‑in‑polygon (odd‑even rule)."""
+        # (Dec 2026: the divisor was max(y1 - y0, 1e-9), wrong for every edge going up -
+        # points inside a tree's outline were "outside" and aims ended up near its edge.
+        # The crossing test already guarantees y1 != y0.)
         inside = False
-        epsilon = 1e-9  # Small value to prevent division by zero
         for (x0, y0), (x1, y1) in zip(self.points, self.points[1:]):
             if ((y0 > y) != (y1 > y)) and \
-               (x < (x1 - x0) * (y - y0) / (max(y1 - y0, epsilon)) + x0):
+               (x < (x1 - x0) * (y - y0) / (y1 - y0) + x0):
                 inside = not inside
         return inside
 

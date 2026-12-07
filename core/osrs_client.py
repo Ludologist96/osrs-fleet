@@ -482,15 +482,25 @@ class RuneLiteClient(GenericWindow):
 
     
     @timeit    
-    def click_toolplane(self, tab: ToolplaneTab,reload_on_tab_change:bool=True):
+    def click_toolplane(self, tab: ToolplaneTab, reload_on_tab_change: bool = True,
+                        force: bool = False) -> bool:
+        """Open a side-panel tab and check on a FRESH screenshot that it opened (Dec 2026:
+        the check used the last cached screenshot - taken before the previous tab click
+        showed - so "back to inventory" after a break could be skipped and the bot read
+        another panel as its inventory for 19 min). force = click even if it looks open
+        already (clicking the open tab does nothing in the game). True = open."""
         match = getattr(self.toolplane, tab.value)
-
-        if self.toolplane.get_active_tab(self.screenshot) != tab.value:
+        for attempt in range(3):
+            sc = self.get_screenshot()
+            if self.toolplane.get_active_tab(sc) == tab.value and not (force and attempt == 0):
+                return True
             self.click(match)
-            time.sleep(random.uniform(.05, .1))
-            if reload_on_tab_change: 
-                # necessary for getting active tab
-                self.get_screenshot()
+            time.sleep(random.uniform(.25, .4))  # the game draws the new tab on its next frame
+            force = False
+        ok = self.toolplane.get_active_tab(self.get_screenshot()) == tab.value
+        if not ok:
+            self.log.warning(f"Side-panel tab {tab.value} didn't open after 3 clicks")
+        return ok
 
     def mouse_position(self) -> Tuple[int, int]:
         """

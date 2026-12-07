@@ -224,6 +224,8 @@ class BotExecutor(HumanMixin, Bot):
                             break
                         if not self.cfg.drop_items.value:
                             self._close_bank()
+                        if self._lost_check():
+                            return
                         if True:  # drop and bank mode alike (bank mode used to walk the old route here)
                             # Marked trees are stumps (their marker disappears): wait for respawn.
                             self.tree_waits += 1
@@ -439,7 +441,10 @@ class BotExecutor(HumanMixin, Bot):
         return False
 
     def _open_bank(self) -> bool:
-        from core.input.mouse_control import ClickType
+        # Dec 2026: the right-click went in while the character still walked ("almost at
+        # the bank: going on"): the banker had slid away -> a "Walk here" menu, 1-2 wasted
+        # menus per trip. Now: stand still, and check the banker is under the mouse.
+        self.settle_if_walked()
         for i in range(4):
             if self.terminate:
                 return False
@@ -454,7 +459,10 @@ class BotExecutor(HumanMixin, Bot):
                 self.camera.search(self.cfg.camera_search_time.value, i - 1)
                 continue
             target = boxes[min(len(boxes) - 1, random.choice((0, 0, 0, 1)))]
-            self.client.click(target, click_type=ClickType.RIGHT)
+            refind = lambda p: self.box_near(self._banker_blobs(self.client.get_screenshot()), p, 60)
+            if not self.aim_click(target.get_point_within(), refind, right=True):
+                time.sleep(random.uniform(0.3, 0.5))
+                continue
             time.sleep(random.uniform(0.15, 0.3))
             if not self._menu_click(["bank"]):
                 continue
@@ -482,11 +490,15 @@ class BotExecutor(HumanMixin, Bot):
         clicks = 0
         menu_mode = False  # the quantity button isn't on All: right-click -> Deposit-All
         t0 = time.time()
+        last_gone = 0
+        dud: set = set()  # slots whose click deposited nothing (Dec 2026: 12 clicks / 29 s on
+        #                   "used" slots that held nothing): never clicked again this trip
         for _ in range(30):
-            if self.terminate:
+            if self.terminate or time.time() - t0 > 12:
                 break
             used = inventory.used_slots(self.client.get_screenshot())
-            rest = [u for u in used if self.inv_slot(u).bounding_box[:2] not in keep_slots]
+            rest = [u for u in used if self.inv_slot(u).bounding_box[:2] not in keep_slots
+                    and self.inv_slot(u).bounding_box[:2] not in dud]
             if not rest:
                 break
             pick = random.choice(rest[:4])
@@ -503,12 +515,21 @@ class BotExecutor(HumanMixin, Bot):
             before, end = len(rest), time.time() + 1.5
             gone = 0
             while time.time() < end:
-                time.sleep(random.uniform(0.15, 0.25))
+                time.sleep(random.uniform(0.12, 0.2))
                 now = [u for u in inventory.used_slots(self.client.get_screenshot())
-                       if self.inv_slot(u).bounding_box[:2] not in keep_slots]
+                       if self.inv_slot(u).bounding_box[:2] not in keep_slots
+                       and self.inv_slot(u).bounding_box[:2] not in dud]
                 gone = before - len(now)
                 if gone > 0:
                     break
+            if gone <= 0:
+                dud.add(self.inv_slot(pick).bounding_box[:2])
+                self.log.debug(f"Deposit click on slot {self.inv_slot(pick).bounding_box[:2]} took nothing: skipping it")
+                # right after a click that took a whole load: the rest are empty slots the
+                # detector misreads with the bank open (seen: 2 wasted clicks, ~5 s)
+                if last_gone >= 3:
+                    break
+            last_gone = gone
             if gone == 1 and before > 3 and not menu_mode:
                 self.log.info("One item per click: using right-click Deposit-All")
                 menu_mode = True
@@ -625,10 +646,21 @@ class BotExecutor(HumanMixin, Bot):
         """Don't click another tree while the character is still walking to this one:
         wait until the Woodcutting overlay says we're chopping (or a timeout)."""
         deadline = time.time() + float(timeout if timeout is not None else self.cfg.chop_start_timeout.value)
+        last, still = None, 0
         while time.time() < deadline and not self.terminate:
             if self.client.is_woodcutting:
                 return True
-            time.sleep(random.uniform(0.4, 0.8))
+            time.sleep(random.uniform(0.4, 0.6))
+            # standing still ~2 s and not chopping: that click didn't take (Dec 2026: it sat
+            # out the whole 12-20 s timeout after a click that missed while walking)
+            t = self.my_tile()
+            if t is not None and t == last:
+                still += 1
+                if still >= 4 and not self.client.is_woodcutting:
+                    self.log.debug("Standing still and not chopping: the click didn't take")
+                    return False
+            else:
+                last, still = t, 0
         self.log.debug("Chopping didn't start before the timeout")
         return False
 
@@ -661,13 +693,52 @@ class BotExecutor(HumanMixin, Bot):
         self.client.move_to((int(near[0] + d * math.cos(a)), int(near[1] + d * math.sin(a))))
         time.sleep(random.uniform(0.08, 0.3))
 
-    def _instant_click(self, target: MatchResult) -> bool:
+    def _lost_check(self, far: float = 40.0) -> bool:
+        """No tree in sight and far from the start area = the character died (respawn in
+        Lumbridge) or was teleported (Dec 2026: the test account suddenly stood in Lumbridge castle
+        and the bot searched for willows there for minutes). Stop, leave it there, and
+        report it like the slayer's death (exit_reason "died": the launcher marks the run
+        dead, no restart, Telegram alert)."""
+        home, t = getattr(self, "_home_tile", None), self.my_tile()
+        if not home or not t:
+            return False
+        d = math.hypot(home[0] - t[0], home[1] - t[1])
+        if d < far:
+            return False
+        try:
+            text = self.client.get_chat_text().lower()
+        except Exception:
+            text = ""
+        dead = "you are dead" in text or "oh dear" in text
+        self.log.critical(f"{d:.0f} tiles from the start area (at {t[0]}, {t[1]}): "
+                          f"{'the character died' if dead else 'died or teleported'}. "
+                          "Stopping and leaving it there.")
+        self.exit_reason = "died"
+        return True
+
+    def _refind_tree(self, color, target, margin: int = 25):
+        """The same marked tree on a fresh screenshot: looked for only within its old box
+        + `margin` px (it moves a few px during the ~0.5 s mouse move; a wider search found
+        a bigger neighbouring tree instead - the aim jumped 46 px). None = gone."""
+        sc = self.client.get_screenshot()
+        bx1, by1, bx2, by2 = (int(v) for v in target.bounding_box)
+        x1, y1 = max(0, bx1 - margin), max(0, by1 - margin)
+        x2, y2 = min(sc.width, bx2 + margin), min(sc.height, by2 + margin)
+        try:
+            m = tools.find_color_box(sc.crop((x1, y1, x2, y2)), color.value, tol=40)
+        except ValueError:
+            return None
+        return m.transform(x1, y1)
+
+    def _instant_click(self, target: MatchResult, color=None) -> bool:
         """Click the tree without reading its mouse-over first, then check that chopping
-        started. False = it didn't (walking, wrong spot, wrong tree): caller verifies."""
+        started. False = it didn't (walking, wrong spot, wrong tree): caller verifies.
+        The aim is checked again when the mouse gets there (aim_click)."""
         pt = target.get_point_within()
-        self._wiggle(pt)
         tile0 = self.my_tile()
-        self.quick_click(pt)
+        refind = (lambda p: self._refind_tree(color, target)) if color is not None else None
+        if not self.aim_click(pt, refind):
+            return False
         self.log.debug(f"Clicked a tree without the mouse-over check at {pt}")
         time.sleep(self.cfg.skip_hover_check.choose())
         if self.client.is_woodcutting:
@@ -702,6 +773,7 @@ class BotExecutor(HumanMixin, Bot):
         Tries the biggest marked tree first; if it is the wrong kind (e.g. an oak
         at low level), hides it and tries the next one."""
         skip: list[MatchResult] = []
+        self.settle_if_walked()  # never aim while the character (= the view) still moves
         for _ in range(self.cfg.trees_per_color.value):
             sc = self.client.get_screenshot()
             for m in skip:
@@ -709,7 +781,7 @@ class BotExecutor(HumanMixin, Bot):
             match = tools.find_color_box(sc, color.value, tol=40)  # raises when none left
             inner = match  # the clickbox outline (a polygon): aim inside it
             if random.random() < self.cfg.skip_hover_chance.value:
-                if self._instant_click(inner):
+                if self._instant_click(inner, color):
                     self._after_click(inner)
                     return True
                 self.log.debug("No chopping after the quick click: checking the mouse-over")
@@ -1287,9 +1359,22 @@ class BotExecutor(HumanMixin, Bot):
             sc = self.client.get_screenshot()
             if self.client.toolplane.get_active_tab(sc) != ToolplaneTab.INVENTORY.value:
                 self.client.click_toolplane(ToolplaneTab.INVENTORY)
-                time.sleep(0.3)
                 sc = self.client.get_screenshot()
             used = len(inventory.used_slots(sc))
+            # Another panel read as the inventory (Dec 2026: "17/28" for 19 min with a full
+            # inventory after a break left the combat tab open - it clicked trees and never
+            # banked). Signs: fewer slots without a bank trip, or no change for 90 s.
+            now = time.time()
+            if used != getattr(self, "_used_seen", (None, 0))[0]:
+                self._used_seen = (used, now)
+            stale = now - self._used_seen[1] > 90
+            if (self._last_used is not None and used < self._last_used) or stale:
+                self.log.warning(f"Inventory reading looks wrong ({self._last_used} -> {used} slots"
+                                 f"{', unchanged 90 s' if stale else ''}): opening the inventory tab again")
+                self._open_inventory(force=True)
+                sc = self.client.get_screenshot()
+                used = len(inventory.used_slots(sc))
+                self._used_seen = (used, time.time())
             if self._last_used is not None and used > self._last_used:
                 self.count("logs", used - self._last_used)
             self._last_used = used

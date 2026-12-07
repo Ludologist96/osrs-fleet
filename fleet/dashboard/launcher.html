@@ -100,6 +100,11 @@
   dialog#cfgd h3 { font-size: 13px; margin: 12px 0 4px; color: var(--muted); }
   dialog#cfgd .btns { display: flex; gap: 6px; margin-top: 12px; }
   dialog#cfgd pre { white-space: pre-wrap; font-size: 12px; margin: 8px 0 0; }
+#jxp { position: fixed; right: 12px; top: 60px; z-index: 50; background: #1d2330; color: #eee; border: 1px solid #4a5570;
+  border-radius: 8px; padding: 10px 12px; width: 330px; box-shadow: 0 4px 18px #0008; font-size: 13px; display: none; }
+#jxp input { width: 100%; box-sizing: border-box; margin: 6px 0; }
+#jxp .btns { display: flex; gap: 6px; flex-wrap: wrap; }
+#jxp pre { white-space: pre-wrap; max-height: 140px; overflow: auto; font-size: 11px; margin: 6px 0 0; }
 </style>
 </head>
 <body>
@@ -153,9 +158,25 @@
     <button id="pxforget" title="Removes the login and the game's machine id from this slot">Forget login</button>
     <button id="pxbrowser" title="Firefox on this slot's screen, through this slot's proxy - make the account there">Open browser here</button>
     <button id="pxbclose">Close browser</button>
+    <button id="pxjagex" title="Jagex Launcher on this slot's screen, through this slot's proxy - log the account in without Windows">Jagex login here</button>
   </div>
   <pre id="pxout"></pre>
 </dialog>
+<div id="jxp">
+  <b id="jxt">Jagex login</b>
+  <div class="small">The launcher opens on this slot's screen (below), through the slot's proxy. Click into a field
+    on the screen, then type here (capitals and @ work here, not on the screen). Choose the character and press Play -
+    the login is saved by itself.</div>
+  <input id="jxin" type="password" autocomplete="off" placeholder="text to type on the screen">
+  <label class="small"><input type="checkbox" id="jxshow"> show text</label>
+  <div class="btns">
+    <button class="primary" id="jxtype">Type</button>
+    <button id="jxtab">Tab</button>
+    <button id="jxenter">Enter</button>
+    <button id="jxclose">Close launcher</button>
+  </div>
+  <pre id="jxout"></pre>
+</div>
 <dialog id="cfgd">
   <b id="cfgt">Settings</b>
   <div class="small" id="cfgfor"></div>
@@ -226,6 +247,12 @@ async function loadAccounts() {
               if (!r.ok) $('err').textContent = r.error || 'copy failed'; }
         catch (err) { b.textContent = 'failed'; $('err').textContent = err.message; } };
       el.appendChild(b);
+      if (sl.proxy) {
+        const jb = document.createElement('button'); jb.className = 'cl'; jb.textContent = 'jagex login';
+        jb.title = 'Log this slot in with the Jagex Launcher on its own screen, through its proxy (no Windows, no home IP)';
+        jb.onclick = (e) => { e.preventDefault(); jagexOpen(sl.slot); };
+        el.appendChild(jb);
+      }
     }
     const pb = document.createElement('button'); pb.className = 'px' + (sl.proxy ? ' on' : '');
     pb.textContent = sl.proxy ? 'proxy ✓' : 'proxy'; pb.title = sl.proxy ? 'This slot uses its own proxy' : 'This slot uses the home IP';
@@ -309,6 +336,46 @@ $('pxbrowser').onclick = async () => {
     browsing.add(pxSlot); syncScreens(); }
 };
 $('pxbclose').onclick = async () => { await slotAct('browser-close', 'Browser closed.'); browsing.delete(pxSlot); syncScreens(); };
+
+// ------------------------------------------------------------- Jagex login in the VM
+let jxSlot = 0, jxUnit = '', jxTimer = 0;
+async function jagexOpen(n) {
+  jxSlot = n; $('jxt').textContent = `Jagex login - slot ${n}`; $('jxout').textContent = 'Starting (the first time it downloads the launcher, 1-3 min)…';
+  $('jxp').style.display = 'block'; browsing.add(n); syncScreens();
+  try { const r = await api(`/api/slot/${n}/jagex-login`, {}); if (!r.ok) throw new Error(r.error || 'failed'); jxUnit = r.unit; }
+  catch (e) { $('jxout').textContent = 'Failed: ' + e.message; return; }
+  clearInterval(jxTimer); jxTimer = setInterval(jagexPoll, 3000);
+}
+async function jagexPoll() {
+  if (!jxUnit) return;
+  try {
+    const t = await fetch(`/api/journal/${jxUnit}`).then(r => r.text());
+    const lines = t.split('\n').filter(l => /fleetctl|LOGIN|launcher|Launcher|Download|Install|proxy|Stopping|Starting|keys/.test(l))
+      .map(l => l.replace(/^\S+ \S+ [^:]+: /, '')).slice(-8);
+    $('jxout').textContent = lines.join('\n');
+    if (/LOGIN SAVED|NO LOGIN SAVED|has no proxy|Can't reach/.test(t)) {
+      clearInterval(jxTimer); jxUnit = '';
+      if (/LOGIN SAVED for/.test(t) && !/NO LOGIN/.test(t)) $('jxout').textContent += '\n✓ Done - the slot is starting RuneLite with this login.';
+      setTimeout(() => { browsing.delete(jxSlot); syncScreens(); refresh(); }, 4000);
+    }
+  } catch (e) {}
+}
+async function jagexType(body) {
+  try { const r = await api(`/api/slot/${jxSlot}/type`, body); if (!r.ok) $('jxout').textContent = 'Typing failed: ' + (r.error || '?'); }
+  catch (e) { $('jxout').textContent = 'Typing failed: ' + e.message; }
+}
+$('pxjagex').onclick = () => { $('pxd').close(); jagexOpen(pxSlot); };
+$('jxtype').onclick = async () => { const v = $('jxin').value; if (!v) return; await jagexType({ text: v }); $('jxin').value = ''; };
+$('jxin').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); $('jxtype').click(); } });
+$('jxshow').onchange = () => { $('jxin').type = $('jxshow').checked ? 'text' : 'password'; };
+$('jxtab').onclick = () => jagexType({ key: 'Tab' });
+$('jxenter').onclick = () => jagexType({ key: 'Return' });
+$('jxclose').onclick = async () => {
+  try { await api(`/api/slot/${jxSlot}/jagex-close`, {}); } catch (e) {}
+  $('jxp').style.display = 'none'; clearInterval(jxTimer); jxUnit = '';
+  browsing.delete(jxSlot); syncScreens(); refresh();
+};
+
 $('impopen').onclick = () => { $('impout').textContent = ''; $('impd').showModal(); };
 $('impclose').onclick = () => { $('impd').close(); refresh(); };
 $('impgo').onclick = async () => {

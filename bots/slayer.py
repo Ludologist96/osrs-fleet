@@ -607,6 +607,7 @@ class BotExecutor(HumanMixin, Bot):
         Sometimes (skip_hover_chance) click at once and check the fight started after;
         if it didn't, the normal mouse-over-checked click follows."""
         self._close_menu()
+        self.settle_if_walked()  # not while the view still slides (walked back home)
         targets = self.find_targets()
         if not targets:
             self.log.debug("No highlighted monster on screen")
@@ -625,7 +626,9 @@ class BotExecutor(HumanMixin, Bot):
             reach_before = self._chat_image()
             if random.random() < self.cfg.skip_hover_chance.value:
                 pt = inner.get_point_within()
-                self.quick_click(pt)
+                # monsters walk: look again when the mouse is there, follow it (Dec 2026)
+                if not self.aim_click(pt, lambda p: self.box_near(self.find_targets(), p, 70)):
+                    continue
                 self._t_click = time.time()
                 time.sleep(self.cfg.skip_hover_check.choose())
                 if self.fight_state() == "fighting":

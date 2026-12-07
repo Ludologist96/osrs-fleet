@@ -133,6 +133,7 @@ class HumanMixin:
             return False
         self.camera.random_move(_v(self.cfg, "camera_rotate_time", (0.3, 1.2)),
                                 float(_v(self.cfg, "camera_zoom_chance", 0.5)))
+        time.sleep(random.uniform(0.2, 0.35))  # the view still eases out of the turn: don't aim yet
         if forced:
             self.log.info(f"Camera fidget (none for {self.actions_since_fidget} actions)")
         self.actions_since_fidget = 0
@@ -312,6 +313,7 @@ class HumanMixin:
                      spread: float = 50.0, label: str = "Walk-away") -> tuple[int, int]:
         """Click the minimap `tiles` away from the player. `toward` = a minimap point: go
         roughly that way (+-`spread` degrees) instead of a random direction."""
+        self._walked_at = time.time()
         mm = self.client.minimap.map
         cx, cy = mm.get_center()  # the player dot sits within ~1 px of it (measured)
         r = min(mm.width, mm.height) / 2 - 8
@@ -555,6 +557,7 @@ class HumanMixin:
         """Walk to a world tile with minimap clicks. True when within `tol` tiles.
         Each click: read the tile (World Location panel) and the camera turn (compass),
         click the minimap toward the target, wait until the character stands still."""
+        self._walked_at = time.time()  # the next click on the world waits until it stands still
         # minimap px per tile = RuneLite's minimap zoom (the launcher sets 4.0); refined below
         ppt = getattr(self, "_mm_ppt", float(_v(self.cfg, "minimap_px_per_tile", 4.0)))
         stuck = 0
@@ -732,6 +735,81 @@ class HumanMixin:
         self.client.move_to(self.inv_point(m))
 
     # ------------------------------------------------------------ quick / double clicks
+    # ------------------------------------------------------------ clicking things that move
+    # Igor (Dec 2026): quick clicks missed a lot - the character was still walking (a walk
+    # that ends "almost there" goes on while the next action starts) or the camera still
+    # turning, so the target slid away during the ~0.5 s mouse move. Now: after a walk,
+    # wait until the character stands still before aiming; and look again when the mouse
+    # is on the target, correcting the aim if it moved.
+    def wait_still(self, timeout: float = 4.0) -> bool:
+        """Until the World Location tile is the same on 3 looks (~0.9 s). True = still."""
+        end = time.time() + timeout
+        last, same = self.my_tile(), 0
+        if last is None:
+            return False
+        while time.time() < end:
+            if self.terminate and not getattr(self, "_homing", False):
+                raise ScriptTerminationException()
+            time.sleep(random.uniform(0.25, 0.33))
+            t = self.my_tile()
+            if t is None:
+                continue
+            if t == last:
+                same += 1
+                if same >= 2:
+                    return True
+            else:
+                last, same = t, 0
+        return False
+
+    def settle_if_walked(self, timeout: float = 4.0) -> None:
+        """After a walk (walk_to_tile / minimap_step): stand still first. No cost otherwise."""
+        if not getattr(self, "_walked_at", 0):
+            return
+        self._walked_at = 0
+        t0 = time.time()
+        if self.wait_still(timeout):
+            self.log.debug(f"Standing still after the walk ({time.time() - t0:.1f}s)")
+
+    def aim_click(self, pt, refind=None, right: bool = False, double: bool = True) -> bool:
+        """Mouse to `pt`, then look again: refind(pt) -> the target's box now (fresh
+        screenshot), or None = it's gone. When `pt` is no longer inside it, a short
+        correction to a new point inside before pressing. False = gone, nothing clicked."""
+        from core.input.mouse_control import ClickType, click
+        self.client.move_to(pt, rand_move_chance=0)
+        if refind is not None:
+            try:
+                box = refind(pt)
+            except ScriptTerminationException:
+                raise
+            except Exception:
+                box = None
+            if box is None:
+                self.log.debug(f"Target gone when the mouse got to {pt}: no click")
+                return False
+            if not box.contains(*pt):
+                new = box.get_point_within()
+                self.log.debug(f"Target moved: aim {pt} -> {new}")
+                pt = new
+                self.client.move_to(pt, rand_move_chance=0)
+        click(-1, -1, click_type=ClickType.RIGHT if right else ClickType.LEFT)
+        if double and not right:
+            self.double_press()
+        return True
+
+    @staticmethod
+    def box_near(boxes, pt, max_dist: float = 90.0):
+        """The box containing pt, else the nearest one within max_dist px (or None)."""
+        best, bd = None, max_dist
+        for b in boxes or []:
+            if b.contains(*pt):
+                return b
+            cx, cy = b.get_center()
+            d = math.hypot(cx - pt[0], cy - pt[1])
+            if d < bd:
+                best, bd = b, d
+        return best
+
     def quick_click(self, target, **kw) -> bool:
         """A click without the mouse-over check; with double_click_chance it clicks a
         second time fast on the same spot (like an impatient player). True = doubled."""

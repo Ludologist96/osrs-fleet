@@ -57,4 +57,8 @@ def browse_tabs(client, control, log, look_time=(2.0, 6.0), max_tabs: int = 3) -
         _sleep(control, random.uniform(*look_time))
     if getattr(client.toolplane, back.value, None) is None:
         back = ToolplaneTab.INVENTORY
-    client.click_toolplane(back)
+    # always click the way back, even if the tab check says it's open already (the check
+    # once said "inventory" while the combat tab was showing - the bot then read the wrong
+    # panel as its inventory); click_toolplane then checks it opened on a fresh screenshot
+    if not client.click_toolplane(back, force=True):
+        log.warning(f"Break: couldn't get back to the {back.name.lower()} tab")
