@@ -377,6 +377,13 @@ class HumanMixin:
                 self.log.warning(f"home_tile '{fixed}' is not 'x,y': ignored")
         if tile is None:
             tile = self.my_tile()
+            # right after RuneLite's restart + login the panel isn't drawn yet for a few
+            # seconds (Dec 2026: "not readable" at a bot start that followed a relogin)
+            for _ in range(8):
+                if tile is not None:
+                    break
+                self.sleep_checked(random.uniform(0.6, 1.0))
+                tile = self.my_tile()
         self._home_tile = tile
         if tile:
             self.log.info(f"Start area: tile {tile[0]}, {tile[1]}"
