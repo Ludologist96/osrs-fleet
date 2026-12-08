@@ -459,6 +459,39 @@ class Launcher:
         else:
             self._set(n, msg=f"couldn't turn level-up pop-ups off ({res.get('error')}); trying next launch")
 
+    def _npc_attack_setup(self, n: int, bot: str):
+        """Igor (Dec 2026): no left-click attacks unless the bot is the slayer - a missed
+        click on an NPC made the woodcutting test account fight (and die) twice. In-game
+        NPC 'Attack' options: "Always right-click" for every bot but the slayer, "Depends
+        on combat levels" for the slayer. Remembered per account (state file), so it only
+        runs when the account switches between slayer and other bots."""
+        acct = self.runs.get(str(n), {}).get("account") or ""
+        if not acct:
+            return
+        want = "npc_combat" if bot == "slayer" else "npc_right"
+        done = self.setup_done.get(acct, [])
+        if want in done:
+            return
+        label = "on combat level (slayer)" if want == "npc_combat" else "right-click only"
+        self._set(n, msg=f"NPC attack option: {label}")
+        try:
+            res = _http("POST", f"{_app(n)}/api/session/setup?what={want}", timeout=90)
+        except Exception as e:
+            res = {"ok": False, "error": str(e)}
+        if res.get("ok"):
+            with _lock:
+                lst = self.setup_done.setdefault(acct, [])
+                for k in ("npc_combat", "npc_right"):
+                    if k in lst:
+                        lst.remove(k)
+                lst.append(want)
+                self._save()
+            return
+        if want == "npc_right":
+            # never run a non-slayer bot with left-click attacks possibly on
+            raise RuntimeError(f"couldn't set NPC attacks to right-click only ({res.get('error') or res.get('now')})")
+        self._set(n, msg=f"couldn't set NPC attack option ({res.get('error')}); the slayer may need it")
+
     def _login(self, n: int, what: str, cancellable: bool = False):
         """Log the slot in. If that fails, restart RuneLite (e.g. the game was updated
         while this client was open) and try once more."""
@@ -523,6 +556,8 @@ class Launcher:
             if fit_window(n):
                 self._set(n, msg="RuneLite window was partly off-screen: moved it back")
             self._account_setup(n)
+            if bot != FREEROAM:
+                self._npc_attack_setup(n, bot)
             if bot == FREEROAM:
                 with _lock:
                     r = self.runs[str(n)]

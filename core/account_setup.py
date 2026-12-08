@@ -129,3 +129,76 @@ def disable_levelup_popup(win) -> dict:
         return {"ok": ok, "was": was, "now": now["text"] if now else "?"}
     finally:
         _close_settings(win)
+
+
+# ------------------------------------------------------------ NPC "Attack" options
+# Igor (Dec 2026): the woodcutting test account died twice while woodcutting - most likely a click that missed
+# the tree landed on an NPC and the left-click attacked it. All Settings -> Controls ->
+# "NPC 'Attack' options" dropdown: "Always right-click" = no left click can start a fight.
+# The slayer needs left-click attacks: "Depends on combat levels" (the game's default).
+NPC_ATTACK = {
+    "right": "Always right-click",
+    "combat": "Depends on combat levels",
+}
+
+
+# Settings side panel, Controls page (fixed layout, measured Dec 7 2026 on slot 8, in the
+# session click frame): the "Controls" header line is found by OCR; from its middle the NPC
+# 'Attack' dropdown sits +124 px down, its options open below it: Depends on combat
+# levels +25, Always right-click +34, Left-click where available +43, Hidden +52.
+NPC_DROPDOWN_DY = 124
+NPC_OPTION_DY = {"combat": 25, "right": 34}
+SUBTAB_ICONS = [(591, -22), (652, -22), (717, -22)]  # x, dy from the header (controls = 1st)
+
+
+def _controls_header(win):
+    return find_line(_sc(win), "Controls", SIDE_PANEL, min_ratio=0.8)
+
+
+def _npc_value(win, cy: int):
+    """The NPC dropdown's value line {text, x1, y1, x2, y2} (or None)."""
+    return find_line(_sc(win), "right-click", (560, cy - 14, 720, cy + 10), min_ratio=0.0)
+
+
+def set_npc_attack(win, mode: str) -> dict:
+    """mode "right" (every bot but the slayer) or "combat" (slayer): the NPC 'Attack'
+    options dropdown in the Settings side panel (Controls). {"ok", "was", "now"}."""
+    want = NPC_ATTACK[mode]
+    key = want.split()[0].lower()  # "always" / "depends"
+    if not tab(win, "settings"):
+        return {"ok": False, "error": "settings tab not found"}
+    try:
+        time.sleep(random.uniform(0.3, 0.6))
+        hdr = _controls_header(win)
+        if not hdr:  # another settings page is showing: try its sub-tab icons
+            for ix, _ in SUBTAB_ICONS:
+                click(win, (ix + random.randint(-3, 3), 218 + random.randint(-3, 3)))
+                time.sleep(random.uniform(0.5, 0.8))
+                hdr = _controls_header(win)
+                if hdr:
+                    break
+        if not hdr:
+            return {"ok": False, "error": "Controls settings page not found"}
+        hy = (hdr["y1"] + hdr["y2"]) // 2
+        dy = hy + NPC_DROPDOWN_DY
+        cur = _npc_value(win, dy)
+        was = cur["text"] if cur else ""
+        if key in was.lower():
+            return {"ok": True, "was": was, "note": f"already '{want}'"}
+        if not cur:
+            return {"ok": False, "error": "NPC 'Attack' dropdown not read", "header_y": hy}
+        click_box(win, cur)                                   # open the dropdown on its value
+        time.sleep(random.uniform(0.7, 1.0))
+        cy = (cur["y1"] + cur["y2"]) // 2
+        opt = find_line(_sc(win), want, (560, cy + 8, 720, cy + 70), min_ratio=0.8)
+        if opt is None:   # the list's small font can defeat the OCR: its measured place
+            ox = (cur["x1"] + cur["x2"]) // 2 + random.randint(-20, 20)
+            opt = {"x1": ox - 2, "y1": cy + NPC_OPTION_DY[mode] - 2, "x2": ox + 2, "y2": cy + NPC_OPTION_DY[mode] + 2}
+        click_box(win, opt)
+        time.sleep(random.uniform(0.6, 0.9))
+        now = _npc_value(win, dy)
+        now_t = now["text"] if now else ""
+        return {"ok": key in now_t.lower(), "was": was or "?", "now": now_t or "?",
+                "value_at": [cur["x1"], cur["y1"]], "option_at": [opt["x1"], opt["y1"]]}
+    finally:
+        tab(win, "inventory")

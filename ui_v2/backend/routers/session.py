@@ -117,14 +117,19 @@ def session_tab(name: str) -> Dict[str, Any]:
 
 @router.post("/setup")
 def session_setup(what: str = "levelup") -> Dict[str, Any]:
-    """One-time account settings (no bot running): what=levelup -> level-up pop-ups off."""
+    """Account game settings (no bot running): what=levelup -> level-up pop-ups off;
+    npc_right / npc_combat -> NPC 'Attack' options Always right-click / Depends on combat."""
     _idle_slot()
     from core import login, account_setup
     from core.control import ScriptControl
     ScriptControl().reset()
-    if what != "levelup":
+    if what not in ("levelup", "npc_right", "npc_combat"):
         raise HTTPException(status_code=400, detail="unknown setup")
     try:
+        if what == "npc_right":   # NPC 'Attack' options: Always right-click
+            return account_setup.set_npc_attack(login._window(), "right")
+        if what == "npc_combat":  # NPC 'Attack' options: Depends on combat levels (slayer)
+            return account_setup.set_npc_attack(login._window(), "combat")
         return account_setup.disable_levelup_popup(login._window())
     except Exception as e:
         return {"ok": False, "error": f"{type(e).__name__}: {e}"}
