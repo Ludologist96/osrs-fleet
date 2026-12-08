@@ -498,6 +498,23 @@ class RuneLiteClient(GenericWindow):
             time.sleep(random.uniform(.25, .4))  # the game draws the new tab on its next frame
             force = False
         ok = self.toolplane.get_active_tab(self.get_screenshot()) == tab.value
+        if not ok and time.time() - getattr(self, "_tabs_refound", 0) > 60:
+            # the tab icons were found in the wrong places (Dec 2026: a bot started right
+            # after RuneLite's restart + login kept failing every tab check all run; a fresh
+            # bot app found them fine): look for them again, click once more
+            self._tabs_refound = time.time()
+            try:
+                old_box = match.bounding_box
+                self.toolplane.find_matches(self.get_screenshot())
+                match = getattr(self.toolplane, tab.value)
+                self.log.warning(f"Side-panel tab {tab.value} not opening: found the tab icons again "
+                                 f"({old_box} -> {match.bounding_box})")
+                if self.toolplane.get_active_tab(self.get_screenshot()) != tab.value:
+                    self.click(match)
+                    time.sleep(random.uniform(.25, .4))
+                ok = self.toolplane.get_active_tab(self.get_screenshot()) == tab.value
+            except Exception as e:
+                self.log.debug(f"Couldn't find the tab icons again: {e}")
         if not ok and self.close_chat_popup():
             # a form in the chat box (e.g. the Report one) swallows the tab clicks (Dec 2026:
             # the woodcutter read the skills tab as a full inventory and banked 0 logs for ages)
@@ -505,7 +522,22 @@ class RuneLiteClient(GenericWindow):
             time.sleep(random.uniform(.25, .4))
             ok = self.toolplane.get_active_tab(self.get_screenshot()) == tab.value
         if not ok:
-            self.log.warning(f"Side-panel tab {tab.value} didn't open after 3 clicks")
+            sc = self.get_screenshot()
+            scores = {k: round(self.toolplane._is_tab_active(sc, m), 3) for k, m in vars(self.toolplane).items()
+                      if isinstance(m, MatchResult)}
+            want = getattr(self.toolplane, tab.value)
+            self.log.warning(f"Side-panel tab {tab.value} didn't open after 3 clicks (red share per tab: "
+                             f"{scores}; {tab.value} box {want.bounding_box if want else None}, "
+                             f"window {self.window.left},{self.window.top} {self.window.width}x{self.window.height})")
+            if not getattr(self, "_tab_shot_saved", False):
+                self._tab_shot_saved = True
+                try:
+                    os.makedirs("data/screenshots/watchdog", exist_ok=True)
+                    path = f"data/screenshots/watchdog/tab-{tab.value}-{time.strftime('%Y%m%d-%H%M%S')}.png"
+                    sc.save(path)
+                    self.log.info(f"Saved {path}")
+                except Exception as e:
+                    self.log.debug(f"Couldn't save the tab screenshot: {e}")
         return ok
 
     # ------------------------------------------------------------------ chat box
