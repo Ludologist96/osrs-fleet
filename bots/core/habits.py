@@ -32,7 +32,7 @@ class HabitsConfig(BotConfigMixin):
     # Clan...) and back to All; otherwise (and sometimes as well) the side-panel tabs.
     break_chat_flip_chance: FloatParam = FloatParam(0.4)
     # Long break: AFK long enough to get logged out (logs back in after),
-    # at most once every 90 minutes.
+    # at most once every 2 hours (ScriptControl.long_break_cooldown_seconds; Igor, Dec 2026: was 90 min).
     long_break_cfg: BreakCfgParam = BreakCfgParam(
         RangeParam(1500, 2000),  # 25-33 minutes, logged out
         FloatParam(0.014)

@@ -27,7 +27,7 @@ class ScriptControl(metaclass=SingletonMeta):
         # Long breaks (AFK long enough to get logged out): own chance/duration and
         # a long cooldown counted from the end of the previous long break.
         self.long_break_config: BreakCfgParam = None
-        self.long_break_cooldown_seconds: float = float(os.environ.get("OSRS_LONG_BREAK_COOLDOWN", 90 * 60))
+        self.long_break_cooldown_seconds: float = float(os.environ.get("OSRS_LONG_BREAK_COOLDOWN", 120 * 60))  # Igor 2026-12-08: 2 h (was 90 min), same in every game
         self.long_break_end: float = 0
         # Play time since the bot started / the last long break ended: past this many
         # seconds a long break is forced (0 = never).
