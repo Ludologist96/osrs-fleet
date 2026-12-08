@@ -1384,6 +1384,19 @@ class RuneLiteClient(GenericWindow):
         """
         self.log.debug("Window resize detected - recalculating UI elements")
         sc = self.get_screenshot()
+        # RuneLite's random-event flash (core/random_events.py) tints the whole canvas for
+        # 2 s: tab icons found during it land in wrong places and stay wrong all run
+        # (Dec 2026 test: "Side-panel tab inventory didn't open" the whole run)
+        try:
+            from core.random_events import flashing
+            for _ in range(8):
+                if not flashing(sc):
+                    break
+                self.log.info("Screen flashing (random event?): waiting before finding the UI")
+                time.sleep(0.5)
+                sc = self.get_screenshot()
+        except Exception as e:
+            self.log.debug(f"Flash check skipped: {e}")
 
         match_jobs = [
             (self.minimap.find_matches, (sc,), {}),

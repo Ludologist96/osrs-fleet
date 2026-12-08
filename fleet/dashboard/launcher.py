@@ -129,7 +129,7 @@ def _random_event_notification() -> str:
     except Exception:  # dashboard started without the bot code on its path
         return ('{"enabled":true,"initialized":true,"override":true,"tray":false,'
                 '"requestFocus":"OFF","sound":"OFF","volume":0,"timeout":0,"gameMessage":true,'
-                '"flash":"SOLID_TWO_SECONDS","flashColor":"#5AFF00FF","sendWhenFocused":true}')
+                '"flash":"SOLID_TWO_SECONDS","flashColor":"#5A00FF00","sendWhenFocused":true}')
 
 
 def bot_rl_settings(bot: str, cfg: dict, current: dict) -> dict:

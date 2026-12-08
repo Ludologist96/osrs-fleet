@@ -3,11 +3,11 @@
 How we notice one: the launcher turns on RuneLite's core "Random Events" plugin for every
 bot. It notifies only when an event NPC targets OUR character (other players' events are
 ignored and their Talk-to/Dismiss entries removed). Its notification is set to
-  - flash the game canvas solid magenta (alpha 0x5A) for two seconds, and
+  - flash the game canvas solid green (alpha 0x5A) for two seconds, and
   - post a game message "Random event spawned: <NPC name>" in the chat box.
 A watcher thread grabs the window ~1.5x a second (no focus change, no clicks) and looks for
-the flash: under a 35% magenta overlay every pixel has R >= 90 and B >= 90 and G <= ~166,
-which normal frames never have over the chat box + side panel. The bot thread handles it at
+the flash: under a 35% green overlay every pixel has G >= 89 and R, B <= ~166, which
+normal frames never have over the chat box + side panel. The bot thread handles it at
 its next loop step (ScriptControl.on_tick, called from propose_break() in every bot).
 
 Phase 1 (now): WATCH only - read which event it is from the chat message, save screenshots,
@@ -26,7 +26,9 @@ import time
 import numpy as np
 
 # Plugin-notification settings written by the launcher (fleet/dashboard/launcher.py)
-FLASH_ARGB = "#5AFF00FF"
+# green: magenta (the first try) is the tree-marker colour, a magenta tint made trees
+# "appear" everywhere; under a green tint the markers lose their colour instead
+FLASH_ARGB = "#5A00FF00"
 NOTIFICATION = ('{"enabled":true,"initialized":true,"override":true,"tray":false,'
                 '"requestFocus":"OFF","sound":"OFF","volume":0,"timeout":0,"gameMessage":true,'
                 f'"flash":"SOLID_TWO_SECONDS","flashColor":"{FLASH_ARGB}","sendWhenFocused":true}}')
@@ -60,20 +62,27 @@ EVENTS = {
 }
 
 
-def flash_score(sc, chat, toolplane) -> float:
-    """Share of 'normal' pixels (min(R,B) < 85 or G > 175) in the chat box + side panel.
-    Normal frames: lots (dark stone, black text, white text). Under the magenta flash: ~0."""
+def flash_score(sc, chat=None, toolplane=None) -> float:
+    """Share of 'normal' pixels (G < 85, or R or B > 175) in the chat box + side panel (or,
+    without those, most of the game canvas). Normal frames: lots (dark stone, black and
+    white text). Under the green flash: ~0."""
     parts = []
-    for m in (chat, toolplane):
-        if m is None:
-            continue
-        a = np.asarray(sc.crop((m.start_x, m.start_y, m.end_x, m.end_y)).convert("RGB"))[::3, ::3]
-        parts.append(a.reshape(-1, 3))
-    if not parts:
-        return 1.0
+    boxes = [m for m in (chat, toolplane) if m is not None]
+    if boxes:
+        crops = [sc.crop((m.start_x, m.start_y, m.end_x, m.end_y)) for m in boxes]
+    else:
+        crops = [sc.crop((12, 34, min(sc.width, 760), min(sc.height, 500)))]
+    for c in crops:
+        parts.append(np.asarray(c.convert("RGB"))[::3, ::3].reshape(-1, 3))
     px = np.concatenate(parts).astype(np.int16)
-    normal = (np.minimum(px[:, 0], px[:, 2]) < 85) | (px[:, 1] > 175)
+    if not len(px):
+        return 1.0
+    normal = (px[:, 1] < 85) | (px[:, 0] > 175) | (px[:, 2] > 175)
     return float(normal.mean())
+
+
+def flashing(sc, chat=None, toolplane=None) -> bool:
+    return flash_score(sc, chat, toolplane) < RandomEventWatcher.THRESHOLD
 
 
 def slug(name: str) -> str:
@@ -100,6 +109,8 @@ class RandomEventWatcher:
 
     PERIOD = 0.65        # s between looks (the flash lasts 2 s)
     THRESHOLD = 0.004    # flash_score below this = flash
+    # without the chat/side-panel boxes (whole canvas: the viewport has green grass, dark
+    # spots) the share stays well above this in normal frames - measured on slot 8 frames
 
     def __init__(self, bot):
         self.bot = bot
