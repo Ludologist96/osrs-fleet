@@ -259,7 +259,8 @@ def act_kind(a: str) -> str:
 
 
 COUNT_NAMES = {"burned": "logs burned", "logs": "logs cut", "banked": "logs banked", "dropped": "dropped",
-               "kills": "kills", "loot": "loot picked up", "buried": "bones buried", "used": "items used"}
+               "kills": "kills", "loot": "loot picked up", "buried": "bones buried", "used": "items used",
+               "randoms": "random events"}
 
 
 def run_seconds(run: dict) -> float:
@@ -276,6 +277,8 @@ def counts_text(counts: dict | None, seconds: float) -> str:
     for k, v in counts.items():
         if not v:
             continue
+        if k.startswith("re_"):
+            continue  # per-event random-event counts: only the total is shown
         rate = f" ({v / hours:.0f}/h)" if hours >= 0.05 else ""
         parts.append(f"{v} {COUNT_NAMES.get(k, k)}{rate}")
     return " · ".join(parts)
@@ -792,6 +795,7 @@ def watcher():
             prev = cur
             continue
         msgs = []
+        randoms = []
         for k, r in cur.items():
             p = prev.get(k)
             if p and p.get("start_at") != r.get("start_at"):
@@ -801,6 +805,12 @@ def watcher():
             bot = "free roam" if r["bot"] == "freeroam" else r["bot"]
             ps = p["status"] if p else None
             st, msg = r["status"], r.get("msg") or ""
+            if st == "running" and p is not None:
+                pc, cc = (p.get("counts") or {}), (r.get("counts") or {})
+                if cc.get("randoms", 0) > pc.get("randoms", 0):
+                    ev = [k[3:].replace("_", " ") for k, v in cc.items()
+                          if k.startswith("re_") and v > pc.get(k, 0)]
+                    randoms.append((n, ev or ["?"]))
             if st == "done" and ps != "done":
                 ran = r.get("stop_at", 0) - r.get("start_at", 0)
                 if r["bot"] == "freeroam":
@@ -831,6 +841,17 @@ def watcher():
         prev = cur
         if msgs and STATE.get("owner"):
             send("\n".join(msgs))
+        for n, events in randoms:
+            if STATE.get("owner"):
+                try:
+                    pic = screens_picture(only=[n])
+                    cap = f"🎲 Random event: {n} {names.get(n) or ''} - {', '.join(events)} (watching only)"
+                    if pic:
+                        send_photo(pic[0], cap)
+                    else:
+                        send(cap)
+                except Exception:
+                    pass
 
 # ------------------------------------------------------------------ main
 

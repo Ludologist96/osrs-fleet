@@ -16,7 +16,7 @@ Accounts keep their saved settings per bot (data/configs/slotN/), so a changed d
 reaches an account that already ran the bot only after its saved value is updated too.
 """
 from bots.core.config import BotConfigMixin
-from bots.core.cfg_types import BreakCfgParam, FloatParam, IntParam, RangeParam
+from bots.core.cfg_types import BooleanParam, BreakCfgParam, FloatParam, IntParam, RangeParam
 
 
 class HabitsConfig(BotConfigMixin):
@@ -37,6 +37,9 @@ class HabitsConfig(BotConfigMixin):
         RangeParam(1500, 2000),  # 25-33 minutes, logged out
         FloatParam(0.014)
     )
+    # Random events (core/random_events.py): watch for our own events (RuneLite's Random
+    # Events plugin flashes the screen). Phase 1 only logs/screenshots/counts them.
+    random_events_watch: BooleanParam = BooleanParam(True)
     # Forced long break after this much play (minutes) without one.
     session_max_minutes: IntParam = IntParam(210)
 

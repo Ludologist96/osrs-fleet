@@ -52,8 +52,22 @@ class HumanMixin:
         c.session_start = now
         c.session_max_seconds = 60.0 * float(_v(self.cfg, "session_max_minutes", 0) or 0)
         self._fatigue_init()
+        self._random_events_init()
         self.log.info("Breaks, alt-tab and walk-away start on cooldown "
                       f"(long break forced after {c.session_max_seconds / 60:.0f} min of play)")
+
+    def _random_events_init(self) -> None:
+        """Watch for random events (core/random_events.py): a thread spots RuneLite's
+        flash, the bot handles it at its next loop step (ScriptControl.on_tick)."""
+        if not _v(self.cfg, "random_events_watch", True):
+            return
+        try:
+            from core.random_events import RandomEventWatcher
+            self.randoms = RandomEventWatcher(self)
+            self.control.on_tick = self.randoms.tick
+            self.randoms.start()
+        except Exception:
+            self.log.warning("Random-event watcher didn't start", exc_info=True)
 
     def _account_name(self) -> str:
         """The logged-in account (RuneLite's window title "RuneLite - Name"), else the slot."""

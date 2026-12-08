@@ -99,8 +99,18 @@ def read_rl_settings(n: int) -> dict:
         for line in Path(f).read_text(errors="replace").splitlines():
             if "=" in line and not line.startswith("#"):
                 k, v = line.split("=", 1)
-                out[k.strip()] = v.strip()
+                out[k.strip()] = _unescape(v.strip())
     return out
+
+
+def _unescape(v: str) -> str:
+    """Java .properties escapes (RuneLite writes JSON values as {"a"\\:1,...}): undo them so
+    a setting compares equal to what we wrote (else RuneLite was restarted every launch)."""
+    if "\\" not in v:
+        return v
+    ctl = {"t": "\t", "n": "\n", "r": "\r", "f": "\f"}
+    return re.sub(r"\\u([0-9a-fA-F]{4})|\\(.)",
+                  lambda m: chr(int(m.group(1), 16)) if m.group(1) else ctl.get(m.group(2), m.group(2)), v)
 
 
 def _set_spots(cfg: dict, spots: dict) -> None:
@@ -110,6 +120,16 @@ def _set_spots(cfg: dict, spots: dict) -> None:
         f = cfg.get(field)
         if isinstance(f, dict) and "value" in f:
             f["value"] = spots.get(key, "")
+
+
+def _random_event_notification() -> str:
+    try:
+        from core.random_events import NOTIFICATION
+        return NOTIFICATION
+    except Exception:  # dashboard started without the bot code on its path
+        return ('{"enabled":true,"initialized":true,"override":true,"tray":false,'
+                '"requestFocus":"OFF","sound":"OFF","volume":0,"timeout":0,"gameMessage":true,'
+                '"flash":"SOLID_TWO_SECONDS","flashColor":"#5AFF00FF","sendWhenFocused":true}')
 
 
 def bot_rl_settings(bot: str, cfg: dict, current: dict) -> dict:
@@ -132,7 +152,12 @@ def bot_rl_settings(bot: str, cfg: dict, current: dict) -> dict:
            "runelite.gpuplugin": "false",  # GPU plugin = OpenGL = software llvmpipe here
            "runelite.fpscontrolplugin": "true", "fpscontrol.limitFps": "true",
            "fpscontrol.maxFps": "20", "fpscontrol.limitFpsUnfocused": "true",
-           "fpscontrol.maxFpsUnfocused": "20", "fpscontrol.drawFps": "false"}
+           "fpscontrol.maxFpsUnfocused": "20", "fpscontrol.drawFps": "false",
+           # random events (core/random_events.py): RuneLite's Random Events plugin notifies
+           # only for OUR event - a 2 s magenta flash the bot spots + a chat line with the
+           # NPC's name - and removes Talk-to/Dismiss from other players' events
+           "runelite.randomeventplugin": "true", "randomevents.removeMenuOptions": "true",
+           "randomevents.notifyAll": _random_event_notification()}
     if bot == "tutorial_island":
         # the tutorial bot talks to these NPCs (cyan hulls), fights rats/a chicken
         # (Opponent Information health bar) and checks it reached the mainland (tile)

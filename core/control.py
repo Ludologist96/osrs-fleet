@@ -71,6 +71,19 @@ class ScriptControl(metaclass=SingletonMeta):
 
     def propose_break(self):
         """Propose break based on configuration."""
+        tick = getattr(self, "on_tick", None)
+        if tick and not getattr(self, "_in_tick", False):
+            # per-loop-step hook of the running bot (random events, core/random_events.py);
+            # every bot calls propose_break() once per loop step (rule R7)
+            self._in_tick = True
+            try:
+                tick()
+            except ScriptTerminationException:
+                raise
+            except Exception:
+                self.log.warning("on_tick hook failed", exc_info=True)
+            finally:
+                self._in_tick = False
         if self.break_config:
             # break_until is when the last break ended (0 = none yet)
             now = time.time()
@@ -194,6 +207,7 @@ class ScriptControl(metaclass=SingletonMeta):
     def reset(self):
         """Reset control flags to default states."""
         self.log.info("Resetting ScriptControl state.")
+        self.on_tick = None  # the new bot sets its own (core/human.py _random_events_init)
         self._terminate = False
         self._pause = False
         self.break_until = 0

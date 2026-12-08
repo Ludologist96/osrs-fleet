@@ -210,11 +210,11 @@ const KIND = (a) => { a = (a || '').toLowerCase();
   if (['done', 'stopped', 'waiting', 'starting', 'logging in', 'restarting', ''].includes(a)) return 'idle';
   return 'good'; };
 const chip = (a) => { const c = document.createElement('span'); c.className = 'act k-' + KIND(a); c.textContent = a || '–'; return c; };
-const COUNT = { burned: 'burned', logs: 'logs', banked: 'banked', dropped: 'dropped', kills: 'kills', loot: 'loot', buried: 'buried', used: 'used' };
+const COUNT = { burned: 'burned', logs: 'logs', banked: 'banked', dropped: 'dropped', kills: 'kills', loot: 'loot', buried: 'buried', used: 'used', randoms: 'random events' };
 function countsText(r) {
   const c = r.counts || {}; const began = r.began_at || r.start_at; const secs = r.ran_s || (Date.now() / 1000 - began);
   const h = secs / 3600;
-  return Object.entries(c).filter(([k, v]) => v).map(([k, v]) => `${v} ${COUNT[k] || k}` + (h >= 0.05 ? ` (${Math.round(v / h)}/h)` : '')).join(' · ');
+  return Object.entries(c).filter(([k, v]) => v && !k.startsWith('re_')).map(([k, v]) => `${v} ${COUNT[k] || k}` + (h >= 0.05 ? ` (${Math.round(v / h)}/h)` : '')).join(' · ');
 }
 const SCREEN_W = 1280, SCREEN_H = 800;
 let runs = {}, names = {}, geom = {}, tiles = {}, shown = [];
