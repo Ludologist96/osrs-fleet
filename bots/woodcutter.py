@@ -1404,6 +1404,14 @@ class BotExecutor(HumanMixin, Bot):
                 sc = self.client.get_screenshot()
                 used = len(inventory.used_slots(sc))
                 self._used_seen = (used, time.time())
+            if self.client.toolplane.get_active_tab(sc) != ToolplaneTab.INVENTORY.value:
+                # another panel (or a form in the chat box) is showing: its pixels look
+                # like a full inventory (Dec 2026: skills tab -> 28/28 -> "Banked 0 logs"
+                # over and over). Close a chat form, open the inventory, decide next time.
+                self.client.close_chat_popup(sc)
+                self._open_inventory(force=True)
+                self.log.warning(f"Can't see the inventory tab (read {used}/28): not banking/dropping on that")
+                return False
             if self._last_used is not None and used > self._last_used:
                 self.count("logs", used - self._last_used)
             self._last_used = used

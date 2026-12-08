@@ -498,9 +498,78 @@ class RuneLiteClient(GenericWindow):
             time.sleep(random.uniform(.25, .4))  # the game draws the new tab on its next frame
             force = False
         ok = self.toolplane.get_active_tab(self.get_screenshot()) == tab.value
+        if not ok and self.close_chat_popup():
+            # a form in the chat box (e.g. the Report one) swallows the tab clicks (Dec 2026:
+            # the woodcutter read the skills tab as a full inventory and banked 0 logs for ages)
+            self.click(match)
+            time.sleep(random.uniform(.25, .4))
+            ok = self.toolplane.get_active_tab(self.get_screenshot()) == tab.value
         if not ok:
             self.log.warning(f"Side-panel tab {tab.value} didn't open after 3 clicks")
         return ok
+
+    # ------------------------------------------------------------------ chat box
+    # Offsets from the chat box's top-left frame corner (sectors.chat), measured on the
+    # fixed-layout client (Dec 2026, slot 8). The filter buttons sit under the chat box.
+    CHAT_BUTTON_Y = 148            # centre, from chat.start_y
+    CHAT_BUTTON_X = {               # centre, from chat.start_x
+        "all": 28, "game": 89, "public": 152, "private": 213,
+        "channel": 276, "clan": 337, "trade": 399,
+    }                               # the red Report button (x ~470) is never clicked
+    CHAT_BUTTON_HALF = (22, 7)      # half width / height of the clickable part
+    _popup_x_img = None
+
+    def chat_button(self, name: str) -> Optional[MatchResult]:
+        """The chat filter button `name` (all/game/public/private/channel/clan/trade)."""
+        chat = getattr(self.sectors, "chat", None)
+        if chat is None or name not in self.CHAT_BUTTON_X:
+            return None
+        cx = chat.start_x + self.CHAT_BUTTON_X[name]
+        cy = chat.start_y + self.CHAT_BUTTON_Y
+        hw, hh = self.CHAT_BUTTON_HALF
+        return MatchResult(cx - hw, cy - hh, cx + hw, cy + hh)
+
+    def chat_popup_close(self, sc: Image.Image = None) -> Optional[MatchResult]:
+        """The X of a form drawn over the chat box (the Report form, Dec 2026: it
+        opened by itself and blocked the side-panel tabs). None = no such form."""
+        chat = getattr(self.sectors, "chat", None)
+        if chat is None:
+            return None
+        if RuneLiteClient._popup_x_img is None:
+            RuneLiteClient._popup_x_img = cv2.cvtColor(
+                np.array(Image.open('data/ui/report-form-x.png').convert('RGB')), cv2.COLOR_RGB2BGR)
+        tpl = RuneLiteClient._popup_x_img
+        sc = sc or self.get_screenshot()
+        # the X sits ~(482, 7) from the chat box's top-left corner: search around there
+        x0, y0 = max(0, chat.end_x - 90), max(0, chat.start_y - 12)
+        x1, y1 = min(sc.width, chat.end_x + 12), min(sc.height, chat.start_y + 45)
+        if x1 - x0 < tpl.shape[1] or y1 - y0 < tpl.shape[0]:
+            return None
+        area = cv2.cvtColor(np.array(sc.crop((x0, y0, x1, y1)).convert('RGB')), cv2.COLOR_RGB2BGR)
+        res = cv2.matchTemplate(area, tpl, cv2.TM_CCOEFF_NORMED)
+        _, conf, _, (mx, my) = cv2.minMaxLoc(res)
+        if conf < 0.85:
+            return None
+        h, w = tpl.shape[:2]
+        # click the middle of the X, not its corners
+        return MatchResult(x0 + mx + 5, y0 + my + 5, x0 + mx + w - 5, y0 + my + h - 5, confidence=conf)
+
+    def close_chat_popup(self, sc: Image.Image = None) -> bool:
+        """Close a form over the chat box with its X and go back to the normal chat.
+        True = one was open (and closed)."""
+        x = self.chat_popup_close(sc)
+        if x is None:
+            return False
+        self.log.warning(f"A form is open in the chat box (X at {x.get_center()}, "
+                         f"{x.confidence:.2f}): closing it")
+        for _ in range(3):
+            self.click(x)
+            time.sleep(random.uniform(.5, .8))
+            if self.chat_popup_close() is None:
+                self.log.info("Chat form closed")
+                return True
+        self.log.warning("Chat form didn't close after 3 clicks on its X")
+        return True
 
     def mouse_position(self) -> Tuple[int, int]:
         """

@@ -177,6 +177,10 @@ class Bot:
             self.log.debug(f"Watchdog: couldn't read the screen: {e}")
             return True
         if st.get("state") == "game":
+            try:
+                self.client.close_chat_popup()  # e.g. the Report form: it blocks the tabs
+            except Exception as e:
+                self.log.debug(f"Watchdog: chat form check failed: {e}")
             self.watchdog_in_game()
             return True
         self.log.warning(f"Watchdog: not in the game (disconnected or logged out; "
@@ -245,8 +249,18 @@ class Bot:
             self.log.warning("Couldn't open the inventory tab", exc_info=True)
 
     def _browse_tabs(self):
+        """A short break spent looking at the screen: side-panel tabs (always back to the
+        inventory) and/or the chat filters (always back to All). The chat part's chance is
+        `break_chat_flip_chance` in the bot's config (HabitsConfig)."""
+        import random
         from core import idle
-        idle.browse_tabs(self.client, self.control, self.log)
+        cfg = getattr(self, "cfg", None)
+        chat_p = getattr(getattr(cfg, "break_chat_flip_chance", None), "value", 0.0) or 0.0
+        chat = random.random() < chat_p
+        if chat:
+            idle.flip_chat_tabs(self.client, self.control, self.log)
+        if not chat or random.random() < 0.3:
+            idle.browse_tabs(self.client, self.control, self.log)
 
     @property
     def terminate(self) -> bool:

@@ -1,7 +1,8 @@
 """
 Things a player does while taking a short break: open a few side-panel tabs
 (skills, quests, equipment...), look at each for a moment, then go back to the
-tab that was open before (normally the inventory).
+inventory tab; or flip through a few chat filters (Game, Public, Clan...) and back
+to All.
 """
 
 from __future__ import annotations
@@ -30,11 +31,10 @@ def _sleep(control, seconds: float) -> None:
 
 
 def browse_tabs(client, control, log, look_time=(2.0, 6.0), max_tabs: int = 3) -> None:
-    sc = client.get_screenshot()
-    before = client.toolplane.get_active_tab(sc) or ToolplaneTab.INVENTORY.value
-    back = next((t for t in ToolplaneTab if t.value == before), ToolplaneTab.INVENTORY)
-    if back == ToolplaneTab.LOGOUT:
-        back = ToolplaneTab.INVENTORY
+    # Always back to the inventory (Igor, Dec 2026): going back to "the tab that was open
+    # before" once left the skills tab open - the woodcutter then couldn't see its
+    # inventory filling up. Every bot works from the inventory tab.
+    back = ToolplaneTab.INVENTORY
 
     # only tabs whose icon was found on this client (an unfound one is None and crashed the break)
     found = [t for t in BROWSE_TABS if getattr(client.toolplane, t.value, None) is not None]
@@ -55,10 +55,35 @@ def browse_tabs(client, control, log, look_time=(2.0, 6.0), max_tabs: int = 3) -
     for t in tabs:
         client.click_toolplane(t)
         _sleep(control, random.uniform(*look_time))
-    if getattr(client.toolplane, back.value, None) is None:
-        back = ToolplaneTab.INVENTORY
     # always click the way back, even if the tab check says it's open already (the check
     # once said "inventory" while the combat tab was showing - the bot then read the wrong
     # panel as its inventory); click_toolplane then checks it opened on a fresh screenshot
     if not client.click_toolplane(back, force=True):
         log.warning(f"Break: couldn't get back to the {back.name.lower()} tab")
+
+
+# Chat filters worth a look; Game and Public more often. Never the Report button.
+CHAT_TABS = ["game", "game", "public", "public", "private", "channel", "clan", "trade"]
+
+
+def flip_chat_tabs(client, control, log, look_time=(1.2, 4.0), max_tabs: int = 3) -> None:
+    """Click through 1-3 chat filters, read each a moment, then back to All.
+    Each tab is clicked once (clicking the shown filter again folds the chat box away);
+    the last click is All, which is never the shown one at that point, so the chat box
+    always ends open on All."""
+    if client.chat_button("all") is None:
+        log.info("Break: chat box not found, no chat tabs to look at")
+        return
+    client.close_chat_popup()
+    tabs = []
+    for _ in range(random.randint(1, max_tabs)):
+        t = random.choice(CHAT_TABS)
+        if t not in tabs:
+            tabs.append(t)
+    log.info(f"Break: flipping chat tabs {', '.join(tabs)}, then back to all")
+    _sleep(control, random.uniform(0.3, 1.0))
+    for t in tabs:
+        client.click(client.chat_button(t))
+        _sleep(control, random.uniform(*look_time))
+    client.click(client.chat_button("all"))
+    _sleep(control, random.uniform(0.3, 0.6))

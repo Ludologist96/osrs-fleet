@@ -28,6 +28,9 @@ class HabitsConfig(BotConfigMixin):
     # Chance a short break is spent looking through the side-panel tabs
     # (skills, quests, equipment...) before going back to the inventory.
     break_ui_browse_chance: FloatParam = FloatParam(0.5)
+    # Of those looking breaks: chance to flip through a few chat filters (Game, Public,
+    # Clan...) and back to All; otherwise (and sometimes as well) the side-panel tabs.
+    break_chat_flip_chance: FloatParam = FloatParam(0.4)
     # Long break: AFK long enough to get logged out (logs back in after),
     # at most once every 90 minutes.
     long_break_cfg: BreakCfgParam = BreakCfgParam(
