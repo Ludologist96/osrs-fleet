@@ -845,7 +845,7 @@ def watcher():
             if STATE.get("owner"):
                 try:
                     pic = screens_picture(only=[n])
-                    cap = f"🎲 Random event: {n} {names.get(n) or ''} - {', '.join(events)} (watching only)"
+                    cap = f"🎲 Random event: {n} {names.get(n) or ''} - {', '.join(events)} (details in the bot's log)"
                     if pic:
                         send_photo(pic[0], cap)
                     else:

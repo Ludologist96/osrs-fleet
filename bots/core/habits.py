@@ -40,6 +40,13 @@ class HabitsConfig(BotConfigMixin):
     # Random events (core/random_events.py): watch for our own events (RuneLite's Random
     # Events plugin flashes the screen). Phase 1 only logs/screenshots/counts them.
     random_events_watch: BooleanParam = BooleanParam(True)
+    # React (off = watch only): 1-5 s after it shows up; free-stuff events are taken (item
+    # dropped, or banked by bank-mode bots); the others: a dice roll per event
+    random_events_react: BooleanParam = BooleanParam(True)
+    random_event_delay: RangeParam = RangeParam(1.0, 5.0)
+    random_event_ignore: FloatParam = FloatParam(0.4)
+    random_event_dismiss: FloatParam = FloatParam(0.35)
+    random_event_refuse: FloatParam = FloatParam(0.25)   # talk to it, answer 2 (refuse)
     # Forced long break after this much play (minutes) without one.
     session_max_minutes: IntParam = IntParam(210)
 

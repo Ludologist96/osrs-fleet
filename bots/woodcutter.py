@@ -563,6 +563,14 @@ class BotExecutor(HumanMixin, Bot):
         self.log.warning("Logs still in the inventory after 3 deposit clicks")
         return 3
 
+    def random_event_items(self, slots) -> bool:
+        """Items from a random event (core/random_events.py): bank mode keeps them for the
+        next bank trip (deposited with the logs); drop mode lets them be dropped."""
+        if not self.cfg.drop_items.value:
+            self.log.info("Random event item(s) stay for the bank")
+            return True
+        return False
+
     def bank_logs(self):
         """Open the bank on a banker, deposit the logs, close the bank."""
         self.log.info("Banking logs...")
@@ -570,10 +578,30 @@ class BotExecutor(HumanMixin, Bot):
             n_logs = len(self.client.get_inv_items([self.cfg.log_type.name], min_confidence=0.9))
         except Exception:
             n_logs = 0
+        keep_slots = set()
+        if self.cfg.keep_items.value:
+            try:
+                for m in self.client.get_inv_items(list(self.cfg.keep_items.value), min_confidence=0.9):
+                    keep_slots.add(self.inv_slot(m).bounding_box[:2])
+            except Exception:
+                self.log.debug("Couldn't read the keep items' slots", exc_info=True)
         if not self._open_bank():
             self.log.warning("Couldn't open the bank")
             return False
         self._deposit_logs()
+        # anything else that isn't a keep item (random-event gifts: gems, coins, a kebab...)
+        # gets banked too - a log click only deposits the logs (Igor, Dec 2026)
+        if keep_slots or not self.cfg.keep_items.value:
+            try:
+                extra = [u for u in inventory.used_slots(self.client.get_screenshot())
+                         if self.inv_slot(u).bounding_box[:2] not in keep_slots]
+                if extra:
+                    self.log.info(f"Banking {len(extra)} other item(s) too")
+                    self._deposit_all_but_keep(keep_slots)
+            except ScriptTerminationException:
+                raise
+            except Exception:
+                self.log.warning("Couldn't bank the other items", exc_info=True)
         left = 0
         try:
             left = len(self.client.get_inv_items([self.cfg.log_type.name], min_confidence=0.9, verify_tab=False))
