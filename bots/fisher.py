@@ -341,26 +341,13 @@ class BotExecutor(_WoodcutterBot):
                 self.log.debug("Not fishing after the quick click: checking the mouse-over")
             self._wiggle(box.get_center())
             if not self.aim_hover_click(box.get_point_within(), refind, [w.lower() for w in self.cfg.spot_hover.value]):
-                # a willow's branches over the spot: its menu still has "Small Net"
-                if not self._spot_menu_click(box, refind):
-                    self.log.debug("Skipping spot (mouse-over)")
-                    continue
+                self.log.debug("Skipping spot (mouse-over)")
+                continue
             t_click = time.time()
             if self._wait_fish_start():
                 self._after_spot_click(box, t_click)
                 return
         raise RuntimeError(f"fishing didn't start ({tried} spot(s) tried)")
-
-    def _spot_menu_click(self, box, refind) -> bool:
-        """Right-click the spot and pick "Small Net" from the menu (when a tree covers the
-        spot, its left click is "Chop down")."""
-        if not self.aim_click(box.get_point_within(), refind, right=True):
-            return False
-        time.sleep(random.uniform(0.15, 0.3))
-        ok = self._menu_click(["small net", "small", "net"])
-        if ok:
-            self.log.debug("Picked Small Net from the spot's menu")
-        return ok
 
     def _after_spot_click(self, box: MatchResult, t_click: float) -> None:
         self.count("spots")

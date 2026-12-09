@@ -823,12 +823,9 @@ class HumanMixin:
         return seen
 
     def _run_target_seen(self, until) -> bool:
-        """`until()` true: wait a player's reaction time first (varies), then go."""
-        if not until():
-            return False
-        lo, hi = _v(self.cfg, "run_click_delay", (0.15, 0.7))
-        time.sleep(random.uniform(lo, hi))
-        return True
+        """`until()` true: go (the reaction time is the looking itself - Igor: no extra
+        random wait between seeing the target and clicking it)."""
+        return bool(until())
 
     def _target_velocity(self, refind, pt):
         """(box now, (vx, vy) px/s): the target found twice ~0.1 s apart. Tiny speeds

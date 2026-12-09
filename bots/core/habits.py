@@ -77,7 +77,6 @@ class HabitsConfig(BotConfigMixin):
     # Click the next target while still running toward it (bank booth, fishing spot...)
     # instead of arriving and standing first - this share of approaches (needs moving_aim).
     run_click_chance: FloatParam = FloatParam(0.8)
-    run_click_delay: RangeParam = RangeParam(0.15, 0.7)   # s from "in view" to the click
     # After a click, sometimes a short extra pause.
     micro_idle_chance: FloatParam = FloatParam(0.07)
     micro_idle: RangeParam = RangeParam(0.25, 0.9)
