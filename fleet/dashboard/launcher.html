@@ -476,11 +476,12 @@ const HABITS = [PCT('alt_tab_chance', 'Alt-tab chance (per minute)'), PCT('walk_
   PCT('skip_hover_chance', 'Quick clicks (no mouse-over check)'), PCT('quick_loot_chance', 'Quick loot clicks (miss more)'),
   PCT('quick_use_chance', 'Quick bury/eat clicks'), PCT('quick_drop_chance', 'Quick drop clicks'),
   PCT('double_click_chance', 'Quick clicks that are double clicks'), PCT('misclick_chance', 'Misclick chance')];
-const TREES = { 'Tree': ['Chop down Tree', 'Logs'], 'Oak': ['Chop down Oak', 'Oak logs'], 'Willow': ['Chop down Willow', 'Willow logs'] };
+const TREES = { 'Tree': ['Chop down Tree', 'Logs'], 'Oak': ['Chop down Oak', 'Oak logs'], 'Willow': ['Chop down Willow', 'Willow logs'],
+  'Yew': ['Chop down Yew', 'Yew logs'] };
 const FORMS = {
   woodcutter: [
     { k: 'drop_items', label: 'Logs when the inventory is full', kind: 'select', opts: [['true', 'Drop them'], ['false', 'Bank them']],
-      note: 'Banking walks the saved bank route (default: Draynor willows ↔ Draynor bank).' },
+      note: 'Banking walks to the nearest F2P bank (Draynor, Varrock, Falador, Edgeville, Al Kharid) and back to the trees.' },
     { k: 'tree', label: 'Trees to cut', kind: 'tree' },
     { k: 'burn_logs', label: 'Firemaking: light the logs right away (tinderbox)', kind: 'bool' },
     { k: 'home_max_tiles', label: 'Walk back to the trees when more than N tiles away', kind: 'int' },
