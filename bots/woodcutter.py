@@ -105,6 +105,7 @@ class BotConfig(HabitsConfig):
     # No marked tree visible: turn the camera to look for one (from the 2nd miss in a row)
     camera_search: BooleanParam = BooleanParam(True)
     camera_search_time: RangeParam = RangeParam(0.6, 1.4)
+    camera_search_every: IntParam = IntParam(6)  # after the first two looks: one look per N waits
 
     
     
@@ -240,7 +241,13 @@ class BotExecutor(HumanMixin, Bot):
                             # all stumps: a good moment to wander a few steps
                             if self.tree_waits >= 2 and self.maybe_walk_away(prefer=True):
                                 continue
-                            if self.cfg.camera_search.value and self.tree_waits >= 2:
+                            # look around on the 2nd and 3rd miss (trees out of view); after that
+                            # they're stumps growing back - a person just waits, glancing around
+                            # now and then (Edgeville yews, Dec 2026: 31 turns in one 45 s wait)
+                            every = max(1, self.cfg.camera_search_every.value)
+                            if self.cfg.camera_search.value and (
+                                    2 <= self.tree_waits <= 3
+                                    or (self.tree_waits > 3 and (self.tree_waits - 3) % every == 0)):
                                 self.camera.search(self.cfg.camera_search_time.value, self.tree_waits - 1)
                             wait = self.cfg.tree_respawn_wait.choose()
                             self.log.info(f"No marked tree available ({e}); waiting {wait:.1f}s "
