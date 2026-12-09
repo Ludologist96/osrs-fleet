@@ -171,6 +171,26 @@ def bot_rl_settings(bot: str, cfg: dict, current: dict) -> dict:
                      "runelite.opponentinfoplugin": "true",
                      "opponentinfo.showOpponentHealthOverlay": "true"})
         return want
+    if bot == "fisher":
+        # the fishing bot: the Fishing plugin draws the spots' tiles (cyan) and shows the
+        # "Fishing / NOT fishing" overlay; bankers highlighted for the bank (green); the
+        # fire is an Object Markers mark the player makes once
+        val = lambda k, d=None: (cfg.get(k) or {}).get("value", d)
+        want = dict(loc)
+        sc = val("spot_color")
+        want.update({"runelite.fishingplugin": "true", "fishing.showTiles": "true",
+                     "fishing.showIcons": "false", "fishing.showNames": "false",
+                     "fishing.showFishingStats": "true", "fishing.onlyCurrent": "false",
+                     # the "Fishing" box (the bot reads it) stays through a cook + bank trip
+                     "fishing.statTimeout": "15",
+                     "fishing.overlayColor": _argb(sc["rgb"] if sc else (0, 140, 255)),
+                     "runelite.objectindicatorsplugin": "true"})
+        if val("drop_items", False) is False:
+            want.update({"runelite.npcindicatorsplugin": "true", "npcindicators.highlightHull": "true",
+                         "npcindicators.npcToHighlight": "Banker"})
+            bt = val("bank_tile")
+            want["npcindicators.npcColor"] = _argb(bt["rgb"] if bt else (0, 255, 0))
+        return want
     if bot not in ("slayer", "woodcutter"):
         return {}
     if bot == "woodcutter":

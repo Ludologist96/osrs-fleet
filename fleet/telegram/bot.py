@@ -235,7 +235,7 @@ ACT_ICON = {
     "walking to bank": "🚶", "walking to trees": "🚶", "walking": "🚶", "dropping": "🗑",
     "roaming": "🚶", "alt tab": "🪟", "short pause": "☕", "long pause": "😴", "paused": "⏸",
     "resting": "❤️", "searching": "🔎", "looking for a target": "🔎", "waiting for trees": "🌳",
-    "logging in": "🔑", "firemaking": "🔥", "free roam": "🧭", "restarting": "🔁",
+    "logging in": "🔑", "firemaking": "🔥", "cooking": "🍳", "walking to fire": "🚶", "free roam": "🧭", "restarting": "🔁",
 }
 # colours for the labels on the screens picture (same idea as the launcher page)
 ACT_COLOR = {
@@ -250,7 +250,7 @@ def act_kind(a: str) -> str:
         return "bad"
     if a in ("short pause", "long pause", "alt tab", "paused", "resting"):
         return "pause"
-    if a in ("roaming", "walking", "walking to bank", "walking to trees", "banking", "searching",
+    if a in ("roaming", "walking", "walking to bank", "walking to trees", "walking to fire", "banking", "searching",
              "looking for a target", "waiting for trees", "free roam", "dropping"):
         return "move"
     if a in ("done", "stopped", "waiting", "starting", "logging in", "restarting", ""):
@@ -258,7 +258,7 @@ def act_kind(a: str) -> str:
     return "good"
 
 
-COUNT_NAMES = {"burned": "logs burned", "logs": "logs cut", "banked": "logs banked", "dropped": "dropped",
+COUNT_NAMES = {"fish": "fish caught", "cooked": "cooked", "burnt": "burnt", "spots": "spots", "burned": "logs burned", "logs": "logs cut", "banked": "banked", "dropped": "dropped",
                "kills": "kills", "loot": "loot picked up", "buried": "bones buried", "used": "items used",
                "randoms": "random events"}
 

@@ -205,12 +205,12 @@ const ACTIVE = ['waiting', 'starting', 'running'];
 const KIND = (a) => { a = (a || '').toLowerCase();
   if (['dead', 'error'].includes(a)) return 'bad';
   if (['short pause', 'long pause', 'alt tab', 'paused', 'resting'].includes(a)) return 'pause';
-  if (['roaming', 'walking', 'walking to bank', 'walking to trees', 'banking', 'searching', 'looking for a target',
+  if (['roaming', 'walking', 'walking to bank', 'walking to trees', 'walking to fire', 'banking', 'searching', 'looking for a target',
        'waiting for trees', 'free roam', 'dropping'].includes(a)) return 'move';
   if (['done', 'stopped', 'waiting', 'starting', 'logging in', 'restarting', ''].includes(a)) return 'idle';
   return 'good'; };
 const chip = (a) => { const c = document.createElement('span'); c.className = 'act k-' + KIND(a); c.textContent = a || '–'; return c; };
-const COUNT = { burned: 'burned', logs: 'logs', banked: 'banked', dropped: 'dropped', kills: 'kills', loot: 'loot', buried: 'buried', used: 'used', randoms: 'random events' };
+const COUNT = { fish: 'fish', cooked: 'cooked', burnt: 'burnt', burned: 'burned', logs: 'logs', banked: 'banked', dropped: 'dropped', kills: 'kills', loot: 'loot', buried: 'buried', used: 'used', randoms: 'random events' };
 function countsText(r) {
   const c = r.counts || {}; const began = r.began_at || r.start_at; const secs = r.ran_s || (Date.now() / 1000 - began);
   const h = secs / 3600;
@@ -486,6 +486,13 @@ const FORMS = {
     { k: 'burn_logs', label: 'Firemaking: light the logs right away (tinderbox)', kind: 'bool' },
     { k: 'home_max_tiles', label: 'Walk back to the trees when more than N tiles away', kind: 'int' },
     { k: 'max_trees_before_forced_break', label: 'Short break after N trees without one (0 = off)', kind: 'int' },
+  ],
+  fisher: [
+    { k: 'cook', label: 'Cook the fish on the marked fire', kind: 'bool' },
+    { k: 'drop_items', label: 'Fish when the inventory is full', kind: 'select', opts: [['false', 'Bank them'], ['true', 'Drop them']],
+      note: 'Banking walks to the nearest F2P bank (Draynor at the net spots) and back to the fishing spot.' },
+    { k: 'home_max_tiles', label: 'Walk back to the fishing spot when more than N tiles away', kind: 'int' },
+    { k: 'max_spots_before_forced_break', label: 'Short break after N spots without one (0 = off)', kind: 'int' },
   ],
   slayer: [
     { k: 'targets', label: 'Monsters to attack', kind: 'list', ph: 'Cow, Chicken' },
