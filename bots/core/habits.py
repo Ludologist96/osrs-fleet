@@ -69,6 +69,15 @@ class HabitsConfig(BotConfigMixin):
     # A quick click is sometimes a fast double click.
     double_click_chance: FloatParam = FloatParam(0.40)
     double_click_gap: RangeParam = RangeParam(0.08, 0.16)  # s between the two clicks
+    # Moving targets (Igor, Dec 2026): before a click on something in the game world, look
+    # twice (~0.1 s apart) to see how fast it slides on screen (the character runs, a cow
+    # walks, the camera turns) and aim where it will be when the mouse gets there; looked
+    # at once more right before the press. Off = the old way (aim, re-check, press).
+    moving_aim: BooleanParam = BooleanParam(False)
+    # Click the next target while still running toward it (bank booth, fishing spot...)
+    # instead of arriving and standing first - this share of approaches (needs moving_aim).
+    run_click_chance: FloatParam = FloatParam(0.8)
+    run_click_delay: RangeParam = RangeParam(0.15, 0.7)   # s from "in view" to the click
     # After a click, sometimes a short extra pause.
     micro_idle_chance: FloatParam = FloatParam(0.07)
     micro_idle: RangeParam = RangeParam(0.25, 0.9)

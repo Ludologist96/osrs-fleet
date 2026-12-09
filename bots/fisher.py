@@ -83,6 +83,9 @@ class BotConfig(HabitsConfig):
     # --- start area / walking ---
     home_tile: StringParam = StringParam("")         # "x,y" of the fishing spot (empty = where it starts)
     home_max_tiles: FloatParam = FloatParam(10.0)
+    # Igor (Dec 2026): aim at moving targets and click them on the run - tried on the
+    # fishing bot first (shared code in core/human.py, off in the other bots for now)
+    moving_aim: BooleanParam = BooleanParam(True)
     # 2 notches farther out than the other bots: the spots sit along the shore and from a few
     # tiles inland they were hidden behind the chat box (Draynor, Dec 2026)
     start_zoom_in: IntParam = IntParam(12)
@@ -316,14 +319,16 @@ class BotExecutor(_WoodcutterBot):
 
     def click_spot(self) -> None:
         """Click a fishing spot (nearest, sometimes the 2nd) and wait until fishing starts."""
-        self.settle_if_walked()
+        if not self.cfg.moving_aim.value:
+            self.settle_if_walked()
+        self._walked_at = 0
         boxes = self._spot_boxes()
         if not boxes:
             raise RuntimeError("no fishing spot in view")
         tried = 0
         for box in boxes[:3] if random.random() > 0.15 else boxes[1:3] + boxes[:1]:
             tried += 1
-            refind = lambda p, b=box: self.box_near(self._spot_boxes(), b.get_center(), 40)
+            refind = lambda p: self.box_near(self._spot_boxes(), p, 60)
             t_click = time.time()
             if random.random() < self.cfg.skip_hover_chance.value:
                 if not self.aim_click(box.get_point_within(), refind):
@@ -334,26 +339,35 @@ class BotExecutor(_WoodcutterBot):
                     self._after_spot_click(box, t_click)
                     return
                 self.log.debug("Not fishing after the quick click: checking the mouse-over")
-            try:
-                self._wiggle(box.get_center())
-                self.client.smart_click_match(box, list(self.cfg.spot_hover.value), retry_hover=3)
-            except RuntimeError as e:
-                self.log.debug(f"Skipping spot ({e})")
-                continue
+            self._wiggle(box.get_center())
+            if not self.aim_hover_click(box.get_point_within(), refind, [w.lower() for w in self.cfg.spot_hover.value]):
+                # a willow's branches over the spot: its menu still has "Small Net"
+                if not self._spot_menu_click(box, refind):
+                    self.log.debug("Skipping spot (mouse-over)")
+                    continue
             t_click = time.time()
             if self._wait_fish_start():
                 self._after_spot_click(box, t_click)
                 return
         raise RuntimeError(f"fishing didn't start ({tried} spot(s) tried)")
 
+    def _spot_menu_click(self, box, refind) -> bool:
+        """Right-click the spot and pick "Small Net" from the menu (when a tree covers the
+        spot, its left click is "Chop down")."""
+        if not self.aim_click(box.get_point_within(), refind, right=True):
+            return False
+        time.sleep(random.uniform(0.15, 0.3))
+        ok = self._menu_click(["small net", "small", "net"])
+        if ok:
+            self.log.debug("Picked Small Net from the spot's menu")
+        return ok
+
     def _after_spot_click(self, box: MatchResult, t_click: float) -> None:
         self.count("spots")
         self._note_tree_spot()
         if self.maybe_misclick(box.get_center()):
-            try:
-                self.client.smart_click_match(box, list(self.cfg.spot_hover.value), retry_hover=2)
-            except RuntimeError:
-                pass
+            self.aim_hover_click(box.get_center(), lambda p: self.box_near(self._spot_boxes(), p, 60),
+                                 [w.lower() for w in self.cfg.spot_hover.value])
             self._wait_fish_start()
         self.micro_idle()
         wait = t_click + random.uniform(1.0, 2.0) - time.time()
@@ -414,6 +428,25 @@ class BotExecutor(_WoodcutterBot):
                 time.sleep(random.uniform(0.1, 0.5))
                 return
 
+    def _walk_with(self, finder, target, **kw) -> bool:
+        """walk_to_tile that may stop early: when the target (`finder` boxes) comes into
+        view nearby, it returns while the character still runs and the next click goes
+        to the target on the run (moving_aim + run_click_chance)."""
+        self._walk_until = self.run_click_until(finder)
+        try:
+            return self.walk_to_tile(target, **kw)
+        finally:
+            self._walk_until = None
+
+    def bank_trip(self) -> bool:
+        """The woodcutter's bank trip, with the walk to the bank stopping as soon as a
+        marked booth is in view (clicked on the run)."""
+        self._walk_until = self.run_click_until(self._booth_boxes)
+        try:
+            return super().bank_trip()
+        finally:
+            self._walk_until = None
+
     def _note_tree_spot(self) -> None:
         """Where it stands fishing = the fishing spot it walks back to after the bank."""
         t = self.my_tile()
@@ -438,7 +471,7 @@ class BotExecutor(_WoodcutterBot):
         self._known_walked = True
         self.log.info(f"No spot in view: walking to the {name} fishing spots ({d:.0f} tiles)")
         self.set_activity("walking")
-        self.walk_to_tile((t[0], t[1], 0), tol=1.5, label=f"the {name} fishing spots")
+        self._walk_with(self._spot_boxes, (t[0], t[1], 0), tol=1.5, label=f"the {name} fishing spots")
         self._tree_spot = (t[0], t[1], 0)
         self.set_activity("working")
         return True
@@ -457,7 +490,7 @@ class BotExecutor(_WoodcutterBot):
         prev = self.activity
         self.set_activity("walking")
         try:
-            self.walk_to_tile(spot, tol=2.0, label="the fishing spot", near=near)
+            self._walk_with(self._spot_boxes, spot, tol=2.0, label="the fishing spot", near=near)
         finally:
             self.set_activity(prev if prev not in (None, "walking") else "working")
         return True
@@ -512,13 +545,15 @@ class BotExecutor(_WoodcutterBot):
         if cur and math.hypot(target[0] - cur[0], target[1] - cur[1]) <= 2.5:
             return
         self.set_activity("walking to fire")
-        self.walk_to_tile((target[0], target[1], 0), tol=2.0, label="the fire", near=2)
+        self._walk_with(self._fire_boxes, (target[0], target[1], 0), tol=2.0, label="the fire", near=2)
         self.set_activity("cooking")
 
     def _click_fire(self) -> bool:
         """Click the marked fire: like the spots, sometimes straight away (quick click, the
         cooking box shows whether it worked), else after the mouse-over says "Cook"."""
-        self.settle_if_walked()
+        if not self.cfg.moving_aim.value:
+            self.settle_if_walked()
+        self._walked_at = 0
         for attempt in range(3):
             boxes = self._fire_boxes()
             if not boxes:
@@ -528,28 +563,23 @@ class BotExecutor(_WoodcutterBot):
                     self.camera.search(self.cfg.camera_search_time.value, attempt)
                 continue
             for box in boxes[:3]:
-                refind = lambda p, b=box: self.box_near(self._fire_boxes(), b.get_center(), 40)
+                refind = lambda p: self.box_near(self._fire_boxes(), p, 60)
                 if random.random() < self.cfg.skip_hover_chance.value:
                     if self.aim_click(box.get_point_within(), refind, double=False):
                         self.log.debug("Clicked the fire without the mouse-over check")
                         self._after_fire_click(box)
                         return True
                     continue
-                try:
-                    self._wiggle(box.get_center())
-                    self.client.smart_click_match(box, ["Cook Fire", "Cook fire", "Cook"], retry_hover=2)
+                self._wiggle(box.get_center())
+                if self.aim_hover_click(box.get_point_within(), refind, ["cook"]):
                     self._after_fire_click(box)
                     return True
-                except RuntimeError as e:
-                    self.log.debug(f"Not the fire ({e})")
+                self.log.debug("Not the fire (mouse-over)")
         return False
 
     def _after_fire_click(self, box) -> None:
         if self.maybe_misclick(box.get_center()):
-            try:
-                self.client.smart_click_match(box, ["Cook Fire", "Cook fire", "Cook"], retry_hover=2)
-            except RuntimeError:
-                pass
+            self.aim_hover_click(box.get_center(), lambda p: self.box_near(self._fire_boxes(), p, 60), ["cook"])
         self.micro_idle()
 
     def cook_all(self) -> None:
@@ -717,7 +747,8 @@ class BotExecutor(_WoodcutterBot):
         self._walked_at = 0
         # stand still first: clicked while still walking in, the booth slid away under the
         # mouse and the first click never opened the bank (8 s lost every trip, Dec 2026)
-        self.wait_still(3.0)
+        if not self.cfg.moving_aim.value:
+            self.wait_still(3.0)
         for attempt in range(3):
             if self.terminate:
                 return False
@@ -730,16 +761,13 @@ class BotExecutor(_WoodcutterBot):
                     continue
                 break
             box = boxes[min(len(boxes) - 1, random.choice((0, 0, 0, 1)))]
-            refind = lambda p, b=box: self.box_near(self._booth_boxes(), b.get_center(), 40)
-            try:
-                if random.random() < self.cfg.skip_hover_chance.value:
-                    if not self.aim_click(box.get_point_within(), refind, double=False):
-                        continue
-                    self.log.debug("Clicked the bank booth without the mouse-over check")
-                else:
-                    self.client.smart_click_match(box, ["Bank Bank booth", "Bank Bank", "Bank booth"], retry_hover=2)
-            except RuntimeError as e:
-                self.log.debug(f"Not a bank booth ({e})")
+            refind = lambda p: self.box_near(self._booth_boxes(), p, 60)
+            if random.random() < self.cfg.skip_hover_chance.value:
+                if not self.aim_click(box.get_point_within(), refind, double=False):
+                    continue
+                self.log.debug("Clicked the bank booth without the mouse-over check")
+            elif not self.aim_hover_click(box.get_point_within(), refind, ["bank bank", "bank booth"]):
+                self.log.debug("Not a bank booth (mouse-over)")
                 continue
             end = time.time() + 8
             while time.time() < end and not self.terminate:
