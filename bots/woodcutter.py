@@ -768,11 +768,25 @@ class BotExecutor(HumanMixin, Bot):
         self.exit_reason = "died"
         return True
 
+    def _tree_view(self, sc):
+        """The screenshot with everything that is not clickable game view blacked out:
+        the top-left overlay panels (World Location tile, Woodcutting stats - a tree
+        reaching under them got quick-clicked there and the character walked off,
+        Edgeville yews Dec 2026), the chat box, minimap and side panel."""
+        from PIL import ImageDraw
+        x1, y1, x2, y2 = 4, 4, 512, 334  # the game view (window coords), as _banker_blobs
+        sc = sc.convert("RGB").copy()
+        d = ImageDraw.Draw(sc)
+        d.rectangle((x1, y1, x1 + 160, y1 + 150), fill=(0, 0, 0))   # overlay panels
+        d.rectangle((x2, 0, sc.width, sc.height), fill=(0, 0, 0))   # minimap + side panel
+        d.rectangle((0, y2, sc.width, sc.height), fill=(0, 0, 0))   # chat box
+        return sc
+
     def _refind_tree(self, color, target, margin: int = 25):
         """The same marked tree on a fresh screenshot: looked for only within its old box
         + `margin` px (it moves a few px during the ~0.5 s mouse move; a wider search found
         a bigger neighbouring tree instead - the aim jumped 46 px). None = gone."""
-        sc = self.client.get_screenshot()
+        sc = self._tree_view(self.client.get_screenshot())
         bx1, by1, bx2, by2 = (int(v) for v in target.bounding_box)
         x1, y1 = max(0, bx1 - margin), max(0, by1 - margin)
         x2, y2 = min(sc.width, bx2 + margin), min(sc.height, by2 + margin)
@@ -846,6 +860,7 @@ class BotExecutor(HumanMixin, Bot):
         self.settle_if_walked()  # never aim while the character (= the view) still moves
         for _ in range(self.cfg.trees_per_color.value):
             sc = self.client.get_screenshot()
+            sc = self._tree_view(sc)
             for m in skip:
                 sc = m.remove_from(sc)
             match = tools.find_color_box(sc, color.value, tol=40)  # raises when none left
