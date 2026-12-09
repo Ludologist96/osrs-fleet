@@ -599,22 +599,35 @@ class BotExecutor(_WoodcutterBot):
             time.sleep(random.uniform(0.3, 0.9))
             keyboard.press_and_release("space")   # cook all (the box remembers "All")
             self.note_action()
-            # wait while the raw fish turn into cooked/burnt ones
+            # one click cooks every fish of the chosen kind: wait until that kind is gone
+            # from the inventory (raw -> cooked / burnt) - no more clicks meanwhile. The
+            # Cooking plugin's box ("Cooking" / "NOT cooking", top left) tells a stop
+            # (level-up message, interrupted) from a slow tick.
+            kinds0 = {n: len(v) for n, v in self._inv_kinds().items() if n in raw_names}
+            kind = None
             last, last_t, end = raw, time.time(), time.time() + self.cfg.cook_timeout.value
-            alt_tabbed = False
+            alt_tabbed, idle = False, 0
             while time.time() < end and not self.terminate:
                 time.sleep(random.uniform(0.6, 1.0))
-                now = self._count_items(raw_names)
-                if now == 0:
-                    break
+                kinds = {n: len(v) for n, v in self._inv_kinds().items() if n in raw_names}
+                now = sum(kinds.values())
+                if kind is None:
+                    gone = [n for n in kinds0 if kinds.get(n, 0) < kinds0[n]]
+                    if gone:
+                        kind = gone[0]
+                        self.log.debug(f"Cooking the {kind.lower()} ({kinds0[kind]})")
+                if now == 0 or (kind and kinds.get(kind, 0) == 0):
+                    break   # this kind is done (the next kind gets its own click)
                 if now < last:
-                    last, last_t = now, time.time()
+                    last, last_t, idle = now, time.time(), 0
                     if not alt_tabbed:
                         alt_tabbed = True
-                        self.maybe_alt_tab(lambda: self._count_items(raw_names) > 0, "cooking")
+                        self.maybe_alt_tab(lambda: self.client.is_cooking, "cooking")
                     continue
-                if time.time() - last_t > self.cfg.cook_stall.value:
-                    break   # stopped (level up / interrupted): the outer loop clicks again
+                idle = 0 if self.client.is_cooking else idle + 1
+                if idle >= 2 and time.time() - last_t > self.cfg.cook_stall.value:
+                    self.log.info("Cooking stopped before the fish were done")
+                    break   # level up / interrupted: the outer loop clicks the fire again
             if last == raw:
                 fails += 1
             time.sleep(random.uniform(0.2, 0.6))
