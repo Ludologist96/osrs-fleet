@@ -190,19 +190,30 @@ def bot_rl_settings(bot: str, cfg: dict, current: dict) -> dict:
         # account (Igor marked it once on the test account, Dec 2026)
         fc = val("fire_color")
         col = "#FF%02X%02X%02X" % tuple(int(c) for c in (fc["rgb"] if fc else (128, 0, 255)))
+        # bank booths: the same, in the booth colour (Igor marked the Draynor booth, Dec 2026)
+        bc = val("booth_color")
+        bcol = "#FF%02X%02X%02X" % tuple(int(c) for c in (bc["rgb"] if bc else (0, 255, 128)))
+        known = {12338: [{"id": 43475, "name": "Fire", "regionX": 24, "regionY": 37},
+                         {"id": 10355, "name": "Bank booth", "regionX": 19, "regionY": 45}]}
         regions = {k: v for k, v in current.items() if k.startswith("objectindicators.region_")}
-        regions.setdefault("objectindicators.region_12338", "[]")
+        for rid in known:
+            regions.setdefault(f"objectindicators.region_{rid}", "[]")
         for k, v in regions.items():
             try:
                 marks = json.loads(v or "[]")
             except ValueError:
                 continue
-            if k.endswith("_12338") and not any(m.get("id") == 43475 for m in marks):
-                marks.append({"id": 43475, "name": "Fire", "regionId": 12338, "regionX": 24,
-                              "regionY": 37, "z": 0, "color": col})
+            rid = int(k.rsplit("_", 1)[1])
+            for kn in known.get(rid, []):
+                if not any(m.get("id") == kn["id"] and m.get("regionX") == kn["regionX"]
+                           and m.get("regionY") == kn["regionY"] for m in marks):
+                    marks.append({"id": kn["id"], "name": kn["name"], "regionId": rid,
+                                  "regionX": kn["regionX"], "regionY": kn["regionY"], "z": 0, "color": col})
             for m in marks:
                 if m.get("name") == "Fire":
                     m["color"] = col
+                elif m.get("name") == "Bank booth":
+                    m["color"] = bcol
             new = json.dumps(marks, separators=(",", ":"))
             if new != v:
                 want[k] = new

@@ -67,8 +67,17 @@ class BotConfig(HabitsConfig):
 
     # --- banking ---
     drop_items: BooleanParam = BooleanParam(False)   # True = drop everything instead of banking
-    bank_tile: RGBParam = RGBParam(0, 255, 0)        # NPC Indicators colour of the bankers
+    # Object Markers colour of the bank booths (left-click "Bank" opens the bank in one
+    # click, as most players do; the launcher recolours marked booths to it)
+    booth_color: RGBParam = RGBParam(0, 255, 128)
+    bank_tile: RGBParam = RGBParam(0, 255, 0)        # NPC Indicators colour of the bankers (fallback)
     bank_max_tiles: IntParam = IntParam(80)
+    # The game's locked inventory slots (bank settings -> Deposit Lock Settings, Jan 2025):
+    # with the keep items' slots locked (once per account), "Deposit inventory" banks
+    # everything else in one click. Not locked (no red frame on the slot): per kind.
+    deposit_lock: BooleanParam = BooleanParam(True)
+    # Test/setup aid: wait this many seconds with the bank open before depositing (0 = off)
+    bank_setup_wait: IntParam = IntParam(0)
     bank_to_trees: RouteParam = RouteParam([])       # unused (the woodcutter's bank code reads it)
 
     # --- start area / walking ---
@@ -164,6 +173,8 @@ class BotExecutor(_WoodcutterBot):
                         if self.spot_waits > self.cfg.max_spot_waits.value:
                             self.log.error(f"No fishing spot for {self.spot_waits} tries in a row. Stopping.")
                             return
+                        if not self.cfg.drop_items.value and self.my_tile() is None:
+                            self._make_sure_bank_closed()   # an open bank hides everything
                         if self._go_trees(max_tiles=4):  # walked off: back to the spot first
                             continue
                         if self._to_known_spots():
@@ -660,14 +671,135 @@ class BotExecutor(_WoodcutterBot):
         if not self._open_bank():
             self.log.warning("Couldn't open the bank")
             return False
-        self._deposit_fish()
-        self._deposit_leftovers(keep_slots)
+        if self.cfg.bank_setup_wait.value > 0:
+            self.log.info(f"Bank setup: waiting {self.cfg.bank_setup_wait.value}s with the bank open")
+            self.sleep_checked(self.cfg.bank_setup_wait.value)
+        done = False
+        if self.cfg.deposit_lock.value and keep_slots:
+            done = self._deposit_locked(keep_slots)
+        if not done:
+            self._deposit_fish()
+            self._deposit_leftovers(keep_slots)
         after = sum(len(v) for v in self._inv_kinds().values())
         n = max(0, before - after)
         self.count("banked", n)
         self.log.info(f"Banked {n} fish" + (f" ({after} left in the inventory)" if after else ""))
         self._last_used = None
         self._close_bank()
+        self._make_sure_bank_closed()
+        return True
+
+    def _make_sure_bank_closed(self) -> None:
+        """The bank window covers the tile panel: no tile = still open, even when the bank
+        check says closed (Dec 2026, after "Deposit inventory": it stayed open and the bot
+        looked for fishing spots behind it). X button, else Escape."""
+        from core.bank import BANK_CLOSE
+        for i in range(3):
+            if self.my_tile() is not None:
+                return
+            try:
+                btn = self.client.find_in_window(BANK_CLOSE, min_scale=1, max_scale=1)
+                if btn.confidence > 0.8:
+                    self.log.info("The bank is still open: closing it")
+                    self.client.click(btn)
+                else:
+                    keyboard.press_and_release("esc")
+            except Exception:
+                self.log.debug("bank close failed", exc_info=True)
+            time.sleep(random.uniform(0.6, 0.9))
+
+    def _booth_boxes(self):
+        return self._color_blobs(self.cfg.booth_color.value, tol=40, min_area=20, dilate=3)
+
+    def _open_bank(self) -> bool:
+        """Left-click a marked bank booth ("Bank Bank booth": one click, like a player);
+        no marked booth in view or it doesn't open: the woodcutter's way (bankers)."""
+        self._walked_at = 0
+        # stand still first: clicked while still walking in, the booth slid away under the
+        # mouse and the first click never opened the bank (8 s lost every trip, Dec 2026)
+        self.wait_still(3.0)
+        for attempt in range(3):
+            if self.terminate:
+                return False
+            if self.bank.is_open:
+                return True
+            boxes = self._booth_boxes()
+            if not boxes:
+                if attempt == 0:
+                    time.sleep(random.uniform(0.4, 0.7))
+                    continue
+                break
+            box = boxes[min(len(boxes) - 1, random.choice((0, 0, 0, 1)))]
+            refind = lambda p, b=box: self.box_near(self._booth_boxes(), b.get_center(), 40)
+            try:
+                if random.random() < self.cfg.skip_hover_chance.value:
+                    if not self.aim_click(box.get_point_within(), refind, double=False):
+                        continue
+                    self.log.debug("Clicked the bank booth without the mouse-over check")
+                else:
+                    self.client.smart_click_match(box, ["Bank Bank booth", "Bank Bank", "Bank booth"], retry_hover=2)
+            except RuntimeError as e:
+                self.log.debug(f"Not a bank booth ({e})")
+                continue
+            end = time.time() + 8
+            while time.time() < end and not self.terminate:
+                time.sleep(random.uniform(0.15, 0.25))
+                if self.bank.is_open:
+                    self.log.info("Bank open (booth)")
+                    return True
+            self.log.info("The bank didn't open from the booth")
+        self.log.info("No marked bank booth worked: using the bankers")
+        return super()._open_bank()
+
+    def _slot_locked(self, xy, sc=None) -> bool:
+        """A locked inventory slot has a red frame while the bank is open (Deposit Lock,
+        Dec 2026: seen on the test account's net slot). Counts red frame pixels."""
+        import numpy as np
+        sc = sc or self.client.get_screenshot()
+        x, y = xy
+        a = np.asarray(sc.convert("RGB").crop((x - 3, y - 3, x + 39, y + 35))).astype(int)
+        red = (a[:, :, 0] > 140) & (a[:, :, 1] < 70) & (a[:, :, 2] < 70)
+        border = red.copy()
+        border[6:-6, 6:-6] = False   # only the frame, not the item's own pixels
+        n = int(border.sum())
+        self.log.debug(f"Slot {xy}: {n} red frame px")
+        return n >= 30
+
+    def _deposit_locked(self, keep_slots: set) -> bool:
+        """All keep slots locked (the game's Deposit Lock, set once per account in the bank
+        settings) -> one click on "Deposit inventory" banks everything else. False = not
+        locked / button not found: the caller deposits per kind."""
+        from core.bank import BANK_DEPO_INV
+        sc = self.client.get_screenshot()
+        if not all(self._slot_locked(xy, sc) for xy in keep_slots):
+            if not getattr(self, "_lock_note", False):
+                self._lock_note = True
+                self.log.info("Keep slots aren't locked (bank settings -> Deposit Lock Settings): "
+                              "depositing item by item")
+            return False
+        btn = self.client.find_in_window(BANK_DEPO_INV, min_scale=1, max_scale=1)
+        if btn.confidence < 0.9:
+            self.log.info(f"Deposit inventory button not found ({btn.confidence:.2f})")
+            return False
+        self.client.click(btn)
+        end = time.time() + 4.5
+        while time.time() < end and not self.terminate:
+            time.sleep(random.uniform(0.15, 0.25))
+            sc = self.client.get_screenshot()
+            rest = [u for u in inventory.used_slots(sc) if self.inv_slot(u).bounding_box[:2] not in keep_slots]
+            if not rest:
+                break
+        # the net must still be there (a lock that wasn't there after all)
+        kept = len(self.client.get_inv_items(list(self.cfg.keep_items.value), min_confidence=0.9,
+                                             verify_tab=False))
+        if not kept:
+            self.log.error("The keep item was deposited too: the lock didn't hold - taking it out")
+            for name in self.cfg.keep_items.value:
+                try:
+                    self.bank.withdraw(name, 1)
+                    time.sleep(random.uniform(0.6, 1.0))
+                except Exception:
+                    self.log.warning(f"Couldn't withdraw {name}", exc_info=True)
         return True
 
     def _deposit_fish(self) -> None:
