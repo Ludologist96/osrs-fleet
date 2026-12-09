@@ -814,7 +814,7 @@ class BotExecutor(HumanMixin, Bot):
         maybe a short pause, maybe alt-tab while it chops."""
         t_click = time.time()
         if self.maybe_misclick(target.get_center()):
-            self.client.smart_click_match(target, [self.cfg.tree_hover.value], retry_hover=3)
+            self.client.smart_click_match(target, self._tree_words(), retry_hover=3)
             t_click = time.time()
         time.sleep(self.cfg.chop_click_delay.choose())
         started = self._wait_for_chop_start()
@@ -824,6 +824,19 @@ class BotExecutor(HumanMixin, Bot):
             if wait > 0:
                 time.sleep(wait)
             self.maybe_alt_tab(lambda: self.client.is_woodcutting, "chopping")
+
+    # Letters the mouse-over OCR mixes up in tree names (seen Dec 2026 at the Edgeville
+    # yews: "Chop down Yew tree" read as "Chop down Vew tree" every time).
+    OCR_TREE_MIXUPS = (("Yew", "Vew"), ("Yew", "Yaw"), ("Oak", "Oek"), ("Willow", "Wiilow"))
+
+    def _tree_words(self) -> list[str]:
+        """tree_hover plus its usual OCR misreads (the hover check is a plain substring test)."""
+        want = str(self.cfg.tree_hover.value)
+        words = [want]
+        for good, bad in self.OCR_TREE_MIXUPS:
+            if good in want:
+                words.append(want.replace(good, bad))
+        return words
 
     def _click_tree_of_color(self, color: RGBParam) -> bool:
         """Click a marked tree of this colour whose mouse-over text matches tree_hover.
@@ -844,7 +857,7 @@ class BotExecutor(HumanMixin, Bot):
                 self.log.debug("No chopping after the quick click: checking the mouse-over")
             try:
                 self._wiggle(match.get_center())
-                self.client.smart_click_match(match, [self.cfg.tree_hover.value],
+                self.client.smart_click_match(match, self._tree_words(),
                                               retry_hover=3, center_point=False)
                 self._after_click(match)
                 return True
