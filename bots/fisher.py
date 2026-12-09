@@ -56,7 +56,9 @@ class BotConfig(HabitsConfig):
 
     # --- cooking ---
     cook: BooleanParam = BooleanParam(True)          # off = bank the raw fish
-    fire_color: RGBParam = RGBParam(255, 0, 200)     # Object Markers colour of the fire
+    # Object Markers colour of the fire: its own colour (not the willows' magenta), so a
+    # click can go straight to it; the launcher recolours marked fires to it
+    fire_color: RGBParam = RGBParam(128, 0, 255)
     cook_timeout: FloatParam = FloatParam(100.0)     # s for one cooking round
     cook_stall: FloatParam = FloatParam(4.5)         # s without a raw fish leaving = stopped
     cooked_items: StringListParam = StringListParam(["Shrimps", "Anchovies"])
@@ -451,8 +453,7 @@ class BotExecutor(_WoodcutterBot):
 
     # ------------------------------------------------------------------ cooking
     def _fire_boxes(self):
-        """Marked objects in the fire colour, smallest first (the fire's outline is much
-        smaller than the willows', which share the colour)."""
+        """Marked objects in the fire colour, smallest first."""
         boxes = self._color_blobs(self.cfg.fire_color.value, tol=40, min_area=15, dilate=3)
         return sorted(boxes, key=lambda b: b.width * b.height)
 
@@ -504,8 +505,8 @@ class BotExecutor(_WoodcutterBot):
         self.set_activity("cooking")
 
     def _click_fire(self) -> bool:
-        """Left-click "Cook" on a marked fire (checked mouse-over). Marked trees share the
-        colour: the mouse-over tells them apart."""
+        """Click the marked fire: like the spots, sometimes straight away (quick click, the
+        cooking box shows whether it worked), else after the mouse-over says "Cook"."""
         self.settle_if_walked()
         for attempt in range(3):
             boxes = self._fire_boxes()
@@ -515,13 +516,30 @@ class BotExecutor(_WoodcutterBot):
                 else:
                     self.camera.search(self.cfg.camera_search_time.value, attempt)
                 continue
-            for box in boxes[:5]:
+            for box in boxes[:3]:
+                refind = lambda p, b=box: self.box_near(self._fire_boxes(), b.get_center(), 40)
+                if random.random() < self.cfg.skip_hover_chance.value:
+                    if self.aim_click(box.get_point_within(), refind, double=False):
+                        self.log.debug("Clicked the fire without the mouse-over check")
+                        self._after_fire_click(box)
+                        return True
+                    continue
                 try:
+                    self._wiggle(box.get_center())
                     self.client.smart_click_match(box, ["Cook Fire", "Cook fire", "Cook"], retry_hover=2)
+                    self._after_fire_click(box)
                     return True
                 except RuntimeError as e:
                     self.log.debug(f"Not the fire ({e})")
         return False
+
+    def _after_fire_click(self, box) -> None:
+        if self.maybe_misclick(box.get_center()):
+            try:
+                self.client.smart_click_match(box, ["Cook Fire", "Cook fire", "Cook"], retry_hover=2)
+            except RuntimeError:
+                pass
+        self.micro_idle()
 
     def cook_all(self) -> None:
         raw_names = list(self.cfg.raw_fish.value)
