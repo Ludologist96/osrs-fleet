@@ -45,7 +45,7 @@ class BotConfig(HabitsConfig):
     # Never deposited / dropped.
     keep_items: StringListParam = StringListParam(["Small fishing net"])
     inv_full_at: IntParam = IntParam(28)            # used slots = full (net + 27 fish)
-    fish_start_timeout: FloatParam = FloatParam(10.0)  # s for "Fishing" to show after a click
+    fish_start_timeout: FloatParam = FloatParam(20.0)  # s max for "Fishing" to show after a click (gives up sooner when it stands still)
     fish_check_delay: RangeParam = RangeParam(1.6, 3.4)  # s between looks while fishing
     skip_hover_chance: FloatParam = FloatParam(0.40)   # quick click on a spot, checked after
     skip_hover_check: RangeParam = RangeParam(1.0, 1.6)
@@ -280,7 +280,8 @@ class BotExecutor(_WoodcutterBot):
         self.maybe_walk_away()
 
     # ------------------------------------------------------------------ fishing spots
-    def _color_blobs(self, rgb, tol: int = 40, min_area: int = 25, dilate: int = 5, shaded: bool = False):
+    def _color_blobs(self, rgb, tol: int = 40, min_area: int = 25, dilate: int = 5, shaded: bool = False,
+                     min_w: int = 6, min_h: int = 4, max_fill: float = 1.0):
         """Boxes of `rgb` outlines in the clickable game view, nearest to the character first.
         shaded: the colour drawn darker (the Fishing plugin's tiles show at ~0.6-0.7 of
         their colour, e.g. 0,140,255 -> 0,98,178): compare the colour scaled to its
@@ -301,6 +302,7 @@ class BotExecutor(_WoodcutterBot):
         else:
             m = ((abs(a[:, :, 0] - r) <= tol) & (abs(a[:, :, 1] - g) <= tol)
                  & (abs(a[:, :, 2] - b) <= tol)).astype(np.uint8)
+        raw = m
         if dilate:
             m = cv2.dilate(m, np.ones((dilate, dilate), np.uint8))
         n, _, st, _ = cv2.connectedComponentsWithStats(m)
@@ -308,14 +310,23 @@ class BotExecutor(_WoodcutterBot):
         out = []
         for k in range(1, n):
             x, y, w, h, area = st[k]
-            if area < min_area or w < 6 or h < 4:
+            if area < min_area or w < min_w or h < min_h:
                 continue
+            if y < 6 or y + h > 330:   # cut off at the edge of the game view: not a whole tile
+                continue
+            if max_fill < 1.0 and raw[y:y + h, x:x + w].sum() > max_fill * w * h:
+                continue   # a filled patch (a player's blue clothes), not a thin tile outline
             box = MatchResult(x + w // 5, y + h // 5, x + w - w // 5, y + h - h // 5)
             out.append((math.hypot(x + w / 2 - px, y + h / 2 - py), box))
         return [b for _, b in sorted(out, key=lambda t: t[0])]
 
     def _spot_boxes(self):
-        return self._color_blobs(self.cfg.spot_color.value, tol=25, min_area=30, shaded=True)
+        # a spot tile is at least ~14x10 px at the bots' zoom (Dec 2026: a 15x6 sliver at the top
+        # edge of the view counted as a spot and the run click went to nothing)
+        px, py = self.PLAYER_PT
+        return [b for b in self._color_blobs(self.cfg.spot_color.value, tol=25, min_area=30, shaded=True,
+                                             min_w=16, min_h=12, max_fill=0.35)
+                if not b.contains(px, py)]   # blue on the character's own clothes
 
     def click_spot(self) -> None:
         """Click a fishing spot (nearest, sometimes the 2nd) and wait until fishing starts."""
@@ -370,6 +381,26 @@ class BotExecutor(_WoodcutterBot):
         if wait > 0:
             time.sleep(wait)
         self.maybe_alt_tab(lambda: self._fishing(), "fishing")
+
+    def _wait_while_walking(self, done, max_s: float = 25.0) -> bool:
+        """After a click on something (maybe from far away, on the run): wait until
+        `done()`, as long as the character still walks there (its tile changes); standing
+        still ~1.5 s without it = the click didn't take. A click from across the area
+        (the booth from the fire: around the bank building) takes longer than a fixed wait."""
+        t0, end = time.time(), time.time() + max_s
+        last, still = None, 0
+        while time.time() < end and not self.terminate:
+            if done():
+                return True
+            time.sleep(random.uniform(0.18, 0.28))
+            t = self.my_tile()
+            if t is not None and t == last:
+                still += 1
+                if still >= 6 and time.time() - t0 > 2.0:
+                    return bool(done())
+            else:
+                last, still = t, 0
+        return False
 
     def _wait_fish_start(self) -> bool:
         """Until the Fishing overlay says "Fishing" (walking there first), or it stands
@@ -624,12 +655,7 @@ class BotExecutor(_WoodcutterBot):
                     continue
             first = False
             # the "how many" box (it walks to the fire first)
-            end, opened = time.time() + 8, False
-            while time.time() < end and not self.terminate:
-                time.sleep(random.uniform(0.2, 0.3))
-                if self._make_box_open():
-                    opened = True
-                    break
+            opened = self._wait_while_walking(self._make_box_open)
             if not opened:
                 fails += 1
                 self.log.info(f"No cooking box after the fire click ({fails}/4)")
@@ -773,12 +799,9 @@ class BotExecutor(_WoodcutterBot):
             elif not self.aim_hover_click(box.get_point_within(), refind, ["bank bank", "bank booth"]):
                 self.log.debug("Not a bank booth (mouse-over)")
                 continue
-            end = time.time() + 8
-            while time.time() < end and not self.terminate:
-                time.sleep(random.uniform(0.15, 0.25))
-                if self.bank.is_open:
-                    self.log.info("Bank open (booth)")
-                    return True
+            if self._wait_while_walking(lambda: self.bank.is_open):
+                self.log.info("Bank open (booth)")
+                return True
             self.log.info("The bank didn't open from the booth")
         self.log.info("No marked bank booth worked: using the bankers")
         return super()._open_bank()

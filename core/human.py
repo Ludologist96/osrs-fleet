@@ -802,7 +802,7 @@ class HumanMixin:
             self.log.debug(f"Standing still after the walk ({time.time() - t0:.1f}s)")
 
     # ------------------------------------------------------------ moving targets
-    def run_click_until(self, finder, max_px: float = 230.0):
+    def run_click_until(self, finder, max_px: float = 160.0):
         """For walk_to_tile (self._walk_until): a callable that says when to stop waiting
         for the walk and click the target on the run - `finder()` -> boxes of the target,
         one within max_px of the character. None when this approach walks all the way
@@ -819,7 +819,23 @@ class HumanMixin:
                 raise
             except Exception:
                 return False
-            return any(math.hypot(b.get_center()[0] - px, b.get_center()[1] - py) <= max_px for b in boxes)
+            near = [b for b in boxes if 25 <= math.hypot(b.get_center()[0] - px, b.get_center()[1] - py) <= max_px
+                    and not b.contains(px, py)
+                    and b.start_x > 30 and b.end_x < 482 and b.start_y > 30 and b.end_y < 305]
+            if near:
+                self.log.debug(f"Run click: target in view at {near[0].bounding_box}")
+                try:
+                    if getattr(self, "_debug_run_shots", 0) < 6:
+                        self._debug_run_shots = getattr(self, "_debug_run_shots", 0) + 1
+                        import os
+                        root = "/mnt/d/osrs-fleet/" if os.path.isdir("/mnt/d/osrs-fleet") else ""
+                        d = f"{root}data/screenshots/run_click"
+                        os.makedirs(d, exist_ok=True)
+                        self.client.get_screenshot().save(
+                            f"{d}/{int(time.time())}-{near[0].bounding_box[0]}-{near[0].bounding_box[1]}.png")
+                except Exception:
+                    pass
+            return bool(near)
         return seen
 
     def _run_target_seen(self, until) -> bool:
@@ -846,9 +862,17 @@ class HumanMixin:
         return box, box.get_center(), time.time()
 
     @staticmethod
-    def _speed(looks):
-        """px/s from 2+ looks (first to last; tiny = still, capped)."""
-        (_, c0, t0), (_, c1, t1) = looks[0], looks[-1]
+    def _foot(box):
+        """The target's bottom middle: steadier than its centre for flickering outlines (a
+        fire's flames grow and shrink upward; the base stays)."""
+        return ((box.start_x + box.end_x) / 2.0, float(box.end_y))
+
+    @classmethod
+    def _speed(cls, looks):
+        """px/s from 2+ looks (first to last, by the targets' bottom middles; tiny = still,
+        capped)."""
+        (b0, _, t0), (b1, _, t1) = looks[0], looks[-1]
+        c0, c1 = cls._foot(b0), cls._foot(b1)
         dt = max(0.03, t1 - t0)
         vx, vy = (c1[0] - c0[0]) / dt, (c1[1] - c0[1]) / dt
         sp = math.hypot(vx, vy)
@@ -857,6 +881,21 @@ class HumanMixin:
         if sp > 450:
             vx, vy = vx * 450 / sp, vy * 450 / sp
         return vx, vy
+
+    @staticmethod
+    def _same_shape(a, b, tol: float = 0.3) -> bool:
+        """Same width (height may flicker - flames): a box half in view changes width."""
+        return abs(a.width - b.width) <= tol * max(a.width, b.width, 1)
+
+    @staticmethod
+    def _capped(box, base, dx, dy):
+        """base + (dx, dy), the lead capped to ~1.2 target sizes (a wrong speed reading
+        never sends the click far off - Dec 2026: 100 px off a booth at the edge)."""
+        cap = 1.2 * max(box.width, box.height, 12)
+        d = math.hypot(dx, dy)
+        if d > cap:
+            dx, dy = dx * cap / d, dy * cap / d
+        return int(base[0] + dx), int(base[1] + dy)
 
     def _fast_move(self, pt, moving: bool):
         """Mouse to a window point: the usual curved move; quicker toward a moving target
@@ -879,12 +918,23 @@ class HumanMixin:
         first = self._look(refind, pt)
         if first is None:
             return False
-        time.sleep(random.uniform(0.05, 0.08))
+        # ~0.15-0.2 s between the looks: over 0.06 s the outline's own flicker (a few px)
+        # looked like 90 px/s of motion (Dec 2026)
+        time.sleep(random.uniform(0.1, 0.14))
         second = self._look(refind, first[1])
         if second is None:
             return False
+        # a box whose size jumps between the looks (coming into view at the edge, half
+        # behind something) moves its centre without the target moving: look once more;
+        # still unsteady = trust no speed (the final look corrects)
+        if not self._same_shape(first[0], second[0]):
+            time.sleep(random.uniform(0.08, 0.12))
+            third = self._look(refind, second[1])
+            if third is None:
+                return False
+            first, second = second, third
         looks = [first, second]
-        vx, vy = self._speed(looks)
+        vx, vy = self._speed(looks) if self._same_shape(first[0], second[0]) else (0.0, 0.0)
         moving = bool(vx or vy)
         box, (cx, cy), t_seen = second
         # the spot inside the target: anywhere when it stands, near the middle when it moves
@@ -896,7 +946,7 @@ class HumanMixin:
         # last look -> press = the small final move (its time is measured) + the rest (learnt)
         lag = getattr(self, "_final_move", 0.1) + getattr(self, "_press_lag", 0.03)
         lead = getattr(self, "_move_time", 0.3) + lag
-        aim = (int(cx + ox + vx * lead), int(cy + oy + vy * lead))
+        aim = self._capped(box, (cx + ox, cy + oy), vx * lead, vy * lead)
         t0 = time.time()
         self._fast_move(aim, moving)
         self._move_time = 0.7 * getattr(self, "_move_time", 0.3) + 0.3 * min(1.0, max(0.08, time.time() - t0))
@@ -909,7 +959,7 @@ class HumanMixin:
         if moving:
             vx, vy = self._speed(looks[-2:]) if len(looks) >= 2 else (vx, vy)
         box, (cx, cy), t_last = last
-        final = (int(cx + ox + vx * lag), int(cy + oy + vy * lag))
+        final = self._capped(box, (cx + ox, cy + oy), vx * lag, vy * lag)
         if not box.contains(*final) and not moving:
             final = box.get_point_within()
         if math.hypot(final[0] - aim[0], final[1] - aim[1]) >= 3:
@@ -942,8 +992,9 @@ class HumanMixin:
         press lag a little (each account learns its own hand)."""
         after = self._look(refind, pressed)
         if after is None:
+            self.log.debug("World click check: target not found right after the press")
             return
-        _, (cx, cy), t_after = after
+        abox, (cx, cy), t_after = after
         vx, vy = v
         sp2 = vx * vx + vy * vy
         if sp2 < 400:
@@ -954,6 +1005,13 @@ class HumanMixin:
         behind = ((px - pressed[0]) * vx + (py - pressed[1]) * vy) / sp2
         lag = getattr(self, "_press_lag", 0.03)
         self._press_lag = min(0.4, max(-0.05, lag + 0.3 * behind))
+        # was the press inside the target (its box moved back to the press time)?
+        dx, dy = px - cx, py - cy
+        hit = abox.transform(int(round(dx)), int(round(dy))).contains(*pressed)
+        self.counts_aim = getattr(self, "counts_aim", [0, 0])
+        self.counts_aim[0 if hit else 1] += 1
+        self.log.debug(f"World click check: {'HIT' if hit else 'MISS'} ({behind * 1000:+.0f} ms "
+                       f"{'behind' if behind > 0 else 'ahead'}; hits {self.counts_aim[0]}, misses {self.counts_aim[1]})")
 
     # old names, kept for the callers
     def aim_hover_click(self, pt, refind, words, right: bool = False, tries: int = 2) -> bool:
