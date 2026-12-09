@@ -827,93 +827,161 @@ class HumanMixin:
         random wait between seeing the target and clicking it)."""
         return bool(until())
 
-    def _target_velocity(self, refind, pt):
-        """(box now, (vx, vy) px/s): the target found twice ~0.1 s apart. Tiny speeds
-        (outline flicker) count as 0; capped so a bad pair never sends the aim far."""
-        t1 = time.time()
-        b1 = refind(pt)
-        if b1 is None:
-            return None, (0.0, 0.0)
-        time.sleep(random.uniform(0.07, 0.11))
-        c1 = b1.get_center()
-        b2 = refind(c1)
-        t2 = time.time()
-        if b2 is None:
-            return None, (0.0, 0.0)
-        c2 = b2.get_center()
-        dt = max(0.03, t2 - t1)
-        vx, vy = (c2[0] - c1[0]) / dt, (c2[1] - c1[1]) / dt
-        sp = math.hypot(vx, vy)
-        if sp < 20:
-            return b2, (0.0, 0.0)
-        if sp > 450:
-            vx, vy = vx * 450 / sp, vy * 450 / sp
-        return b2, (vx, vy)
-
-    def _lead_move(self, pt, refind):
-        """Mouse to where the target will be: its speed from two looks, the lead = how
-        long the mouse moves usually take (learnt). Then one more look and a short
-        correction. Returns the final point, or None (target gone)."""
-        box, (vx, vy) = self._target_velocity(refind, pt)
-        if box is None:
-            return None
-        cx, cy = box.get_center()
-        # keep the chosen spot inside the target, relative to its centre
-        ox, oy = pt[0] - cx, pt[1] - cy
-        if not box.contains(int(cx + ox), int(cy + oy)):
-            ox, oy = 0, 0
-        lead = getattr(self, "_move_time", 0.35)
-        aim = (int(cx + ox + vx * lead), int(cy + oy + vy * lead))
-        t0 = time.time()
-        self.client.move_to(aim, rand_move_chance=0)
-        self._move_time = 0.7 * lead + 0.3 * min(1.0, max(0.1, time.time() - t0))
-        if vx or vy:
-            self.log.debug(f"Moving target ({vx:.0f},{vy:.0f} px/s): aimed {lead:.2f}s ahead at {aim}")
+    # The "world click" (Igor, Dec 2026): ONE way to click anything in the game world -
+    # still or moving. Looks at the target 2-3 times to learn how it slides on screen,
+    # moves the mouse (curved, as always) to where it will be, takes a last look and makes
+    # a tiny correction toward where it will be at the PRESS (that delay is measured and
+    # learnt per account), presses. Sometimes it glances at the mouse-over first (or always,
+    # when the caller needs it); double clicks and misclicks stay as habits on top.
+    def _look(self, refind, pt):
+        """(box, centre, time) of the target near pt now, or None."""
         try:
-            now = refind(aim)
+            box = refind(pt)
         except ScriptTerminationException:
             raise
         except Exception:
-            now = None
-        if now is None:
-            self.log.debug(f"Target gone when the mouse got to {aim}: no click")
+            box = None
+        if box is None:
             return None
-        if not now.contains(*aim):
-            nx, ny = now.get_center()
-            new = (int(nx + ox * 0.5 + vx * 0.06), int(ny + oy * 0.5 + vy * 0.06))
-            if not now.contains(*new):
-                new = now.get_point_within()
-            self.log.debug(f"Target moved: aim {aim} -> {new}")
-            self.client.move_to(new, rand_move_chance=0)
-            aim = new
-        return aim
+        return box, box.get_center(), time.time()
 
+    @staticmethod
+    def _speed(looks):
+        """px/s from 2+ looks (first to last; tiny = still, capped)."""
+        (_, c0, t0), (_, c1, t1) = looks[0], looks[-1]
+        dt = max(0.03, t1 - t0)
+        vx, vy = (c1[0] - c0[0]) / dt, (c1[1] - c0[1]) / dt
+        sp = math.hypot(vx, vy)
+        if sp < 20:
+            return 0.0, 0.0
+        if sp > 450:
+            vx, vy = vx * 450 / sp, vy * 450 / sp
+        return vx, vy
+
+    def _fast_move(self, pt, moving: bool):
+        """Mouse to a window point: the usual curved move; quicker toward a moving target
+        (a hand flicks to something sliding away)."""
+        if not moving:
+            self.client.move_to(pt, rand_move_chance=0)
+            return
+        from core.input import mouse_control
+        w = self.client.window
+        mouse_control.move_to(pt[0] + w.left, pt[1] + w.top, speed=random.uniform(1300, 1900),
+                              overshoot_prob=0.2)
+
+    def world_click(self, pt, refind, words=None, need_hover: bool = False,
+                    right: bool = False, double: bool = True) -> bool:
+        """Click a target in the game world (see above). `refind(p)` -> the target's box near
+        p on a fresh screenshot (None = gone). `words`: mouse-over words that name the
+        target - read always when need_hover, else now and then (hover_glance_chance).
+        True = pressed (whether the action started is the caller's check)."""
+        from core.input.mouse_control import ClickType, click
+        first = self._look(refind, pt)
+        if first is None:
+            return False
+        time.sleep(random.uniform(0.05, 0.08))
+        second = self._look(refind, first[1])
+        if second is None:
+            return False
+        looks = [first, second]
+        vx, vy = self._speed(looks)
+        moving = bool(vx or vy)
+        box, (cx, cy), t_seen = second
+        # the spot inside the target: anywhere when it stands, near the middle when it moves
+        ox, oy = pt[0] - first[1][0], pt[1] - first[1][1]
+        if moving:
+            ox, oy = ox * 0.35, oy * 0.35
+        if not box.contains(int(cx + ox), int(cy + oy)):
+            ox, oy = 0, 0
+        # last look -> press = the small final move (its time is measured) + the rest (learnt)
+        lag = getattr(self, "_final_move", 0.1) + getattr(self, "_press_lag", 0.03)
+        lead = getattr(self, "_move_time", 0.3) + lag
+        aim = (int(cx + ox + vx * lead), int(cy + oy + vy * lead))
+        t0 = time.time()
+        self._fast_move(aim, moving)
+        self._move_time = 0.7 * getattr(self, "_move_time", 0.3) + 0.3 * min(1.0, max(0.08, time.time() - t0))
+        # last look: where it is now, and where it will be when the button goes down
+        last = self._look(refind, aim)
+        if last is None:
+            self.log.debug(f"Target gone when the mouse got to {aim}: no click")
+            return False
+        looks.append(last)
+        if moving:
+            vx, vy = self._speed(looks[-2:]) if len(looks) >= 2 else (vx, vy)
+        box, (cx, cy), t_last = last
+        final = (int(cx + ox + vx * lag), int(cy + oy + vy * lag))
+        if not box.contains(*final) and not moving:
+            final = box.get_point_within()
+        if math.hypot(final[0] - aim[0], final[1] - aim[1]) >= 3:
+            t1 = time.time()
+            self._fast_move(final, moving)
+            self._final_move = 0.7 * getattr(self, "_final_move", 0.1) + 0.3 * min(0.6, time.time() - t1)
+        # mouse-over: always when needed, else a glance now and then
+        glance = float(_v(self.cfg, "hover_glance_chance", 0.15) or 0)
+        if words and (need_hover or random.random() < glance):
+            ws = [w.lower() for w in ([words] if isinstance(words, str) else words)]
+            time.sleep(random.uniform(0.05, 0.1))
+            texts = [t.lower() for t in self.client.get_hover_texts() if t]
+            if not any(w in t for w in ws for t in texts):
+                self.log.debug(f"Mouse-over {texts} doesn't name {ws}: no click")
+                return False
+        t_press = time.time()
+        click(-1, -1, click_type=ClickType.RIGHT if right else ClickType.LEFT)
+        if double and not right:
+            self.double_press()
+        if moving:
+            self._learn_lag(refind, final, (vx, vy), t_last, t_press)
+            self.log.debug(f"World click on a moving target ({vx:.0f},{vy:.0f} px/s) at {final}, "
+                           f"lead {lead:.2f}s, final move {getattr(self, '_final_move', 0.1):.2f}s, "
+                           f"extra lag {getattr(self, '_press_lag', 0.03):.2f}s")
+        return True
+
+    def _learn_lag(self, refind, pressed, v, t_last, t_press) -> None:
+        """Right after a press on a moving target: where was it really at the press? The
+        error along its direction says whether the bot clicks early or late - adjust the
+        press lag a little (each account learns its own hand)."""
+        after = self._look(refind, pressed)
+        if after is None:
+            return
+        _, (cx, cy), t_after = after
+        vx, vy = v
+        sp2 = vx * vx + vy * vy
+        if sp2 < 400:
+            return
+        # the target's centre at the press, estimated back from this look
+        px, py = cx - vx * (t_after - t_press), cy - vy * (t_after - t_press)
+        # how far behind (+) / ahead (-) of it we pressed, in seconds of its motion
+        behind = ((px - pressed[0]) * vx + (py - pressed[1]) * vy) / sp2
+        lag = getattr(self, "_press_lag", 0.03)
+        self._press_lag = min(0.4, max(-0.05, lag + 0.3 * behind))
+
+    # old names, kept for the callers
     def aim_hover_click(self, pt, refind, words, right: bool = False, tries: int = 2) -> bool:
-        """A checked click on a target that may move: lead the aim (moving_aim), read the
-        mouse-over, press when it names one of `words`; else follow the target and read
-        again. Without moving_aim: aim, re-check, read, press."""
+        if _v(self.cfg, "moving_aim", False):
+            for _ in range(tries + 1):
+                if self.world_click(pt, refind, words, need_hover=True, right=right, double=False):
+                    return True
+                box = refind(pt)
+                if box is None:
+                    return False
+                pt = box.get_point_within()
+            return False
         from core.input.mouse_control import ClickType, click
         words = [w.lower() for w in ([words] if isinstance(words, str) else words)]
         for i in range(tries + 1):
-            if _v(self.cfg, "moving_aim", False):
-                aim = self._lead_move(pt, refind)
-            else:
-                self.client.move_to(pt, rand_move_chance=0)
-                box = refind(pt)
-                aim = None if box is None else (pt if box.contains(*pt) else box.get_point_within())
-                if aim is not None and aim != pt:
-                    self.client.move_to(aim, rand_move_chance=0)
-            if aim is None:
+            self.client.move_to(pt, rand_move_chance=0)
+            box = refind(pt)
+            if box is None:
                 return False
+            if not box.contains(*pt):
+                pt = box.get_point_within()
+                self.client.move_to(pt, rand_move_chance=0)
             time.sleep(random.uniform(0.06, 0.12))
             texts = [t.lower() for t in self.client.get_hover_texts() if t]
             if any(w in t for w in words for t in texts):
                 click(-1, -1, click_type=ClickType.RIGHT if right else ClickType.LEFT)
                 return True
-            self.log.debug(f"Mouse-over {texts} doesn't name {words} ({i + 1}/{tries + 1})")
-            # something else is on top at this spot (a tree over a fishing spot): another
-            # point of the target next time
-            box = refind(aim)
+            box = refind(pt)
             if box is None:
                 return False
             pt = box.get_point_within()
@@ -925,19 +993,7 @@ class HumanMixin:
         correction to a new point inside before pressing. False = gone, nothing clicked."""
         from core.input.mouse_control import ClickType, click
         if refind is not None and _v(self.cfg, "moving_aim", False):
-            try:
-                aim = self._lead_move(pt, refind)
-            except ScriptTerminationException:
-                raise
-            except Exception:
-                self.log.debug("moving aim failed", exc_info=True)
-                aim = None
-            if aim is None:
-                return False
-            click(-1, -1, click_type=ClickType.RIGHT if right else ClickType.LEFT)
-            if double and not right:
-                self.double_press()
-            return True
+            return self.world_click(pt, refind, right=right, double=double)
         self.client.move_to(pt, rand_move_chance=0)
         if refind is not None:
             try:

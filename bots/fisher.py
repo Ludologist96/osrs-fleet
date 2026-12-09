@@ -330,31 +330,40 @@ class BotExecutor(_WoodcutterBot):
             tried += 1
             refind = lambda p: self.box_near(self._spot_boxes(), p, 60)
             t_click = time.time()
-            if random.random() < self.cfg.skip_hover_chance.value:
-                if not self.aim_click(box.get_point_within(), refind):
+            if self.cfg.moving_aim.value:
+                # the world click: aim (moving or not), a mouse-over glance now and then,
+                # the result = fishing starts
+                if not self.world_click(box.get_point_within(), refind, self._spot_words()):
                     continue
-                self.log.debug("Clicked a spot without the mouse-over check")
-                time.sleep(self.cfg.skip_hover_check.choose())
-                if self._wait_fish_start():
-                    self._after_spot_click(box, t_click)
-                    return
-                self.log.debug("Not fishing after the quick click: checking the mouse-over")
-            self._wiggle(box.get_center())
-            if not self.aim_hover_click(box.get_point_within(), refind, [w.lower() for w in self.cfg.spot_hover.value]):
-                self.log.debug("Skipping spot (mouse-over)")
-                continue
+            else:
+                if random.random() < self.cfg.skip_hover_chance.value:
+                    if not self.aim_click(box.get_point_within(), refind):
+                        continue
+                    self.log.debug("Clicked a spot without the mouse-over check")
+                    time.sleep(self.cfg.skip_hover_check.choose())
+                    if self._wait_fish_start():
+                        self._after_spot_click(box, t_click)
+                        return
+                    self.log.debug("Not fishing after the quick click: checking the mouse-over")
+                self._wiggle(box.get_center())
+                if not self.aim_hover_click(box.get_point_within(), refind, self._spot_words()):
+                    self.log.debug("Skipping spot (mouse-over)")
+                    continue
             t_click = time.time()
             if self._wait_fish_start():
                 self._after_spot_click(box, t_click)
                 return
         raise RuntimeError(f"fishing didn't start ({tried} spot(s) tried)")
 
+    def _spot_words(self):
+        return [w.lower() for w in self.cfg.spot_hover.value]
+
     def _after_spot_click(self, box: MatchResult, t_click: float) -> None:
         self.count("spots")
         self._note_tree_spot()
         if self.maybe_misclick(box.get_center()):
             self.aim_hover_click(box.get_center(), lambda p: self.box_near(self._spot_boxes(), p, 60),
-                                 [w.lower() for w in self.cfg.spot_hover.value])
+                                 self._spot_words())
             self._wait_fish_start()
         self.micro_idle()
         wait = t_click + random.uniform(1.0, 2.0) - time.time()
@@ -551,6 +560,11 @@ class BotExecutor(_WoodcutterBot):
                 continue
             for box in boxes[:3]:
                 refind = lambda p: self.box_near(self._fire_boxes(), p, 60)
+                if self.cfg.moving_aim.value:
+                    if self.world_click(box.get_point_within(), refind, ["cook"], double=False):
+                        self._after_fire_click(box)
+                        return True
+                    continue
                 if random.random() < self.cfg.skip_hover_chance.value:
                     if self.aim_click(box.get_point_within(), refind, double=False):
                         self.log.debug("Clicked the fire without the mouse-over check")
@@ -749,7 +763,10 @@ class BotExecutor(_WoodcutterBot):
                 break
             box = boxes[min(len(boxes) - 1, random.choice((0, 0, 0, 1)))]
             refind = lambda p: self.box_near(self._booth_boxes(), p, 60)
-            if random.random() < self.cfg.skip_hover_chance.value:
+            if self.cfg.moving_aim.value:
+                if not self.world_click(box.get_point_within(), refind, ["bank bank", "bank booth"], double=False):
+                    continue
+            elif random.random() < self.cfg.skip_hover_chance.value:
                 if not self.aim_click(box.get_point_within(), refind, double=False):
                     continue
                 self.log.debug("Clicked the bank booth without the mouse-over check")

@@ -77,6 +77,9 @@ class HabitsConfig(BotConfigMixin):
     # Click the next target while still running toward it (bank booth, fishing spot...)
     # instead of arriving and standing first - this share of approaches (needs moving_aim).
     run_click_chance: FloatParam = FloatParam(0.8)
+    # With moving_aim: the share of world clicks that read the mouse-over first (a glance);
+    # the rest trust the aim and check the result (the old "quick click" is gone there).
+    hover_glance_chance: FloatParam = FloatParam(0.15)
     # After a click, sometimes a short extra pause.
     micro_idle_chance: FloatParam = FloatParam(0.07)
     micro_idle: RangeParam = RangeParam(0.25, 0.9)
