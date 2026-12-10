@@ -395,6 +395,21 @@ class BotExecutor(_WoodcutterBot):
             except Exception:
                 self.log.error("Cooking failed", exc_info=True)
         if self._dropping():
+            if self.cfg.cook.value:
+                raw = self._count_items(self._list("raw_fish"))
+                if raw:
+                    # Igor (Dec 10): never throw raw fish away - try the fire again with
+                    # the next look at the full inventory; stop after 3 failed rounds
+                    self._cook_fails = getattr(self, "_cook_fails", 0) + 1
+                    self.log.warning(f"{raw} raw fish left after cooking - not dropping them "
+                                     f"(cooking failed {self._cook_fails}/3 times in a row)")
+                    if self._cook_fails >= 3:
+                        self.log.error("Cooking failed 3 times in a row. Stopping.")
+                        self.exit_reason = "cook_failed"
+                        self.control.terminate = True
+                    self._last_used = None
+                    return
+                self._cook_fails = 0
             self.set_activity("dropping")
             self.drop_logs()  # everything but the gear slots, shift-click
             self._go_trees(max_tiles=self.cfg.home_max_tiles.value)
@@ -975,46 +990,44 @@ class BotExecutor(_WoodcutterBot):
         self._walk_with(self._fire_boxes, (target[0], target[1], 0), tol=2.0, label="the fire", near=2)
         self.set_activity("cooking")
 
-    def _click_fire(self) -> bool:
-        """Click the marked fire: like the spots, sometimes straight away (quick click, the
-        cooking box shows whether it worked), else after the mouse-over says "Cook"."""
-        if not self.cfg.moving_aim.value:
-            self.settle_if_walked()
-        self._walked_at = 0
-        for attempt in range(3):
-            boxes = self._fire_boxes()
-            if not boxes:
-                if attempt == 0:
-                    time.sleep(random.uniform(0.4, 0.8))
-                else:
-                    self.camera.search(self.cfg.camera_search_time.value, attempt)
-                continue
-            for box in boxes[:3]:
-                refind = lambda p: self.box_near(self._fire_boxes(), p, 60)
-                if self.cfg.moving_aim.value:
-                    # always read the mouse-over on the fire: a Draynor character often stands
-                    # on it and a click talked to him (3 of 6 trips, Dec 10)
-                    if self.world_click(box.get_point_within(), refind, ["cook"], need_hover=True, double=False):
-                        self._after_fire_click(box)
-                        return True
-                    continue
-                if random.random() < self.cfg.skip_hover_chance.value:
-                    if self.aim_click(box.get_point_within(), refind, double=False):
-                        self.log.debug("Clicked the fire without the mouse-over check")
-                        self._after_fire_click(box)
-                        return True
-                    continue
-                self._wiggle(box.get_center())
-                if self.aim_hover_click(box.get_point_within(), refind, ["cook"]):
-                    self._after_fire_click(box)
-                    return True
-                self.log.debug("Not the fire (mouse-over)")
-        return False
+    def _fire_click_once(self) -> bool:
+        """One click on the marked fire in view (world click; the mouse-over is only a
+        glance and never blocks an unreadable reading - the result decides). False = no
+        fire in view."""
+        boxes = self._fire_boxes()
+        if not boxes:
+            return False
+        box = boxes[0]
+        refind = lambda p: self.box_near(self._fire_boxes(), p, 60)
+        if self.cfg.moving_aim.value:
+            ok = self.world_click(box.get_point_within(), refind, ["cook"], double=False)
+        else:
+            ok = self.aim_click(box.get_point_within(), refind, double=False)
+        if ok:
+            self._after_fire_click(box)
+        return ok
 
     def _after_fire_click(self, box) -> None:
         if self.maybe_misclick(box.get_center()):
-            self.aim_hover_click(box.get_center(), lambda p: self.box_near(self._fire_boxes(), p, 60), ["cook"])
+            self.aim_click(box.get_center(), lambda p: self.box_near(self._fire_boxes(), p, 60), double=False)
         self.micro_idle()
+
+    def _fire_in_view(self) -> bool:
+        """Igor (Dec 10): a visible fire is clicked straight away - walk only when it can't
+        be seen (then the walk stops as soon as it comes into view)."""
+        if self._fire_boxes():
+            return True
+        for wp in self._fire_waypoints():
+            if self.terminate:
+                return False
+            self._walk_fire(wp)
+            if self._fire_boxes():
+                return True
+        for n in range(1, 3):
+            self.camera.search(self.cfg.camera_search_time.value, n)
+            if self._fire_boxes():
+                return True
+        return False
 
     def cook_all(self) -> None:
         raw_names = self._list("raw_fish")
@@ -1028,55 +1041,29 @@ class BotExecutor(_WoodcutterBot):
         self.set_activity("cooking")
         fails = 0
         t_all = time.time()
-        found = False
-        for wp in self._fire_waypoints():   # get the fire on screen
-            if self.terminate:
-                return
-            self._walk_fire(wp)
-            if self._click_fire():
-                found = True
-                break
-        if not found:
-            self.log.warning("Couldn't find the marked fire: banking the raw fish")
+        if not self._fire_in_view():
+            self.log.warning("Couldn't find the marked fire")
+            self._debug_shot("no-fire")
             return
-        first = True
-        while not self.terminate and fails < 4 and time.time() - t_all < 240:
+        while not self.terminate and fails < 3 and time.time() - t_all < 240:
             raw = self._count_items(raw_names)
             if raw == 0:
                 break
-            if not first:
-                if self._continue_shown():  # a level-up message stopped the cooking
-                    time.sleep(random.uniform(0.4, 1.2))
-                    keyboard.press_and_release("space")
-                    time.sleep(random.uniform(0.5, 0.9))
-                if not self._click_fire():
-                    fails += 1
-                    self.log.info(f"Fire not found ({fails}/4)")
-                    if self._fire_spot:
-                        self._walk_fire(tuple(self._fire_spot[:2]))
-                    continue
-            first = False
-            # the "how many" box (it walks to the fire first)
-            # the "how many" box - or the cooking already going (it went on without the
-            # box: 3 "no cooking box" in a night while the fish got cooked anyway)
-            # "Cooking" in the plugin box alone isn't enough: it still shows for a few
-            # seconds after the previous kind finished, and the bot then skipped the box,
-            # waited, and clicked the fire a second time (Dec 10, every trip). Cooking going
-            # on = the box says so AND a raw fish has left the inventory since the click.
+            if self._continue_shown():  # a level-up message stopped the cooking
+                time.sleep(random.uniform(0.4, 1.2))
+                keyboard.press_and_release("space")
+                time.sleep(random.uniform(0.5, 0.9))
+            # cooking going on = the plugin box says "Cooking" AND a raw fish left the
+            # inventory since the click (the box still says "Cooking" a few s after a kind
+            # is done - the bot then clicked the fire twice every trip, Dec 10)
             going = lambda: self.client.is_cooking and self._count_items(raw_names) < raw
-            opened = self._wait_while_walking(lambda: self._make_box_open() or going())
-            if not opened:
-                # a click on the run: the character arrives, then the first fish takes a
-                # few ticks - give it that time before calling it a miss (Dec 10: every
-                # trip clicked the fire a second time here)
-                end = time.time() + 4.0
-                while not opened and time.time() < end and not self.terminate:
-                    time.sleep(random.uniform(0.25, 0.4))
-                    opened = self._make_box_open() or going()
-            if not opened:
+            started = lambda: self._make_box_open() or going()
+            if not self.click_and_confirm(self._fire_click_once, started, "Fire", tries=3):
                 fails += 1
-                self.log.info(f"No cooking box after the fire click ({fails}/4)")
+                self.log.info(f"Cooking didn't start ({fails}/3)")
                 self._debug_shot("no-cook-box")
+                if not self._fire_in_view():
+                    break
                 continue
             already = not self._make_box_open() and going()
             t = self.my_tile()

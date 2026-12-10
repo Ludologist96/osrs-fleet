@@ -976,8 +976,13 @@ class HumanMixin:
             ws = [w.lower() for w in ([words] if isinstance(words, str) else words)]
             time.sleep(random.uniform(0.05, 0.1))
             texts = [t.lower() for t in self.client.get_hover_texts() if t]
-            if not any(w in t for w in ws for t in texts):
-                self.log.debug(f"Mouse-over {texts} doesn't name {ws}: no click")
+            # Igor (Dec 10): the mouse-over reading fails a lot ('', '_', 'ss' on the fire -
+            # the bot then never clicked and gave up). Only a CLEAR other text stops the
+            # click (e.g. "talk-to ..." when an NPC stands on the target); unreadable text
+            # = click anyway, the result after the click decides (click_and_confirm)
+            readable = [t for t in texts if sum(ch.isalpha() for ch in t) >= 6]
+            if readable and not any(w in t for w in ws for t in readable):
+                self.log.debug(f"Mouse-over {readable} doesn't name {ws}: no click")
                 return False
         t_press = time.time()
         click(-1, -1, click_type=ClickType.RIGHT if right else ClickType.LEFT)
@@ -989,6 +994,48 @@ class HumanMixin:
                            f"lead {lead:.2f}s, final move {getattr(self, '_final_move', 0.1):.2f}s, "
                            f"extra lag {getattr(self, '_press_lag', 0.03):.2f}s")
         return True
+
+    def click_and_confirm(self, do_click, started, label: str, tries: int = 3,
+                          settle: float = 2.5, max_wait: float = 20.0) -> bool:
+        """Igor's rule (Dec 10 2026) for every click in the game world: click, then judge
+        the click by its RESULT, not by the mouse-over. `started()` = the expected action
+        began (cooking box / cooking, bank open, fishing, chopping, a fight). After a click:
+        while the character still walks, wait; once it stands, wait `settle` s more (an
+        animation or the first game tick); still nothing = a misclick -> click again (up to
+        `tries`). `do_click()` -> True when it pressed (False = target not in view)."""
+        for attempt in range(1, tries + 1):
+            if self.terminate and not getattr(self, "_homing", False):
+                raise ScriptTerminationException()
+            if started():
+                return True
+            if not do_click():
+                self.log.info(f"{label}: target not in view (click {attempt}/{tries})")
+                time.sleep(random.uniform(0.3, 0.6))
+                continue
+            if self.wait_result(started, settle=settle, max_wait=max_wait):
+                if attempt > 1:
+                    self.log.info(f"{label}: worked on click {attempt}")
+                return True
+            self.log.info(f"{label}: nothing happened after click {attempt}/{tries} - a misclick, clicking again")
+        return False
+
+    def wait_result(self, started, settle: float = 2.5, max_wait: float = 20.0) -> bool:
+        """Until started() is true; the wait ends `settle` s after the character stopped
+        moving (World Location tile unchanged) or at max_wait."""
+        end = time.time() + max_wait
+        last, still_since = self.my_tile(), time.time()
+        while time.time() < end:
+            if self.terminate and not getattr(self, "_homing", False):
+                raise ScriptTerminationException()
+            if started():
+                return True
+            time.sleep(random.uniform(0.2, 0.3))
+            t = self.my_tile()
+            if t is not None and t != last:
+                last, still_since = t, time.time()
+            elif time.time() - still_since >= settle:
+                return bool(started())
+        return bool(started())
 
     def _learn_lag(self, refind, pressed, v, t_last, t_press) -> None:
         """Right after a press on a moving target: where was it really at the press? The
