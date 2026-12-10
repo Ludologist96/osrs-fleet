@@ -130,9 +130,14 @@ redsocks {{
         conf += f'    login = "{p["login"]}";\n    password = "{p["password"]}";\n'
     conf += "}\n"
     path = f"{DIR}/slot{n}.redsocks.conf"
+    try:
+        old = open(path).read()
+    except OSError:
+        old = None
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write(conf)
+    return old != conf   # changed: this slot's redsocks needs a restart
 
 
 def ipt(*args: str, v6: bool = False, check: bool = True):
@@ -177,13 +182,14 @@ def build_rules(slots_ips: dict[int, str]):
 def apply() -> dict:
     os.makedirs(DIR, mode=0o755, exist_ok=True)
     slots = slots_with_proxy()
-    ips, errors = {}, {}
+    ips, errors, changed = {}, {}, set()
     ensure_tools(redsocks=bool(slots))
     for n in slots:
         try:
             p = parse(open(url_path(n)).read())
             ip = resolve(p["host"])
-            write_redsocks_conf(n, p, ip)
+            if write_redsocks_conf(n, p, ip):
+                changed.add(n)
             ips[n] = ip
         except Exception as e:  # keep the kill switch even if this slot's config is bad
             errors[n] = str(e)
@@ -199,9 +205,13 @@ def apply() -> dict:
     for n in slots:
         # --no-block: osrs-proxy@N starts After= osrs-proxy-rules, which runs this same apply;
         # waiting here would deadlock (that's what hung the first import).
+        # Dec 10 2026: restarting every slot's redsocks cut the game connection of accounts
+        # that were playing (the Fishing plugin then lost its spots) - only restart a slot
+        # whose proxy changed or whose redsocks isn't running
         if n in errors:
             run(["systemctl", "stop", "--no-block", f"osrs-proxy@{n}.service"], check=False)
-        else:
+        elif n in changed or run(["systemctl", "is-active", "--quiet", f"osrs-proxy@{n}.service"],
+                                 check=False).returncode != 0:
             run(["systemctl", "restart", "--no-block", f"osrs-proxy@{n}.service"], check=False)
     # stop redsocks of slots that were switched off
     res = run(["systemctl", "list-units", "--plain", "--no-legend", "osrs-proxy@*"], check=False)
@@ -338,7 +348,7 @@ def set_url(n: int, url: str):
         f.write(url.strip() + "\n")
 
 
-def import_list(slots: list[int], forget: bool, path: str | None) -> dict:
+def import_list(slots: list[int], forget: bool, path: str | None, prefer: str = "") -> dict:
     from urllib.parse import quote
     file, rows = find_list(path)
     if not slots:
@@ -358,6 +368,10 @@ def import_list(slots: list[int], forget: bool, path: str | None) -> dict:
         # (some providers give SOCKS5 one port up). Keep the first one that reaches the game.
         tries = [f"http://{auth}{host}:{port}", f"socks5://{auth}{host}:{port}",
                  f"socks5://{auth}{host}:{port + 1}"]
+        if prefer == "socks5":
+            # Dec 10 2026: HTTP-type slots passed the test but RuneLite hung at "Connecting
+            # to server..." (and its start-up download timed out) - SOCKS5 slots were fine
+            tries = tries[1:] + tries[:1]
         good = None
         for url in tries:
             set_url(n, url)
@@ -412,16 +426,18 @@ def main():
         elif a[:1] == ["test"] and len(a) == 2:
             r = test(int(a[1]))
         elif a[:1] == ["import"]:
-            rest, forget, path, spec = a[1:], False, None, ""
+            rest, forget, path, spec, prefer = a[1:], False, None, "", ""
             while rest:
                 x = rest.pop(0)
                 if x == "--forget":
                     forget = True
                 elif x == "--file" and rest:
                     path = rest.pop(0)
+                elif x == "--socks5":
+                    prefer = "socks5"
                 else:
                     spec = x
-            r = import_list(parse_slots(spec) if spec else [], forget, path)
+            r = import_list(parse_slots(spec) if spec else [], forget, path, prefer)
         elif a == ["apply"]:
             r = apply()
         else:

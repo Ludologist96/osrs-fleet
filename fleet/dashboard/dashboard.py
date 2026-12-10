@@ -444,7 +444,8 @@ class Handler(BaseHTTPRequestHandler):
             spec = str(b.get("slots", ""))
             if not re.fullmatch(r"[0-9,\-]*", spec):
                 return self._json({"ok": False, "error": "slots like 1-5 or 1,2,3"}, 400)
-            args = ["proxy", "import"] + ([spec] if spec else []) + (["--forget"] if b.get("forget") else [])
+            args = (["proxy", "import"] + ([spec] if spec else []) + (["--forget"] if b.get("forget") else [])
+                    + (["--socks5"] if str(b.get("prefer", "")).lower() == "socks5" else []))
             return self._json(start_update(*args))
         if m := re.fullmatch(r"/api/slot/(\d+)/botcfg/([a-z0-9_]+)", self.path):
             # {"drop_items": true, ...}: change some of slot N's saved settings of a bot
