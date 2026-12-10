@@ -382,6 +382,22 @@ class BotExecutor(_WoodcutterBot):
             time.sleep(wait)
         self.maybe_alt_tab(lambda: self._fishing(), "fishing")
 
+    def _debug_shot(self, what: str, limit: int = 4) -> None:
+        """A few screenshots of odd moments per run, for checking them later
+        (D:\\osrs-fleet\\data\\screenshots\\fisher on the fleet)."""
+        n = getattr(self, "_debug_shots", 0)
+        if n >= limit:
+            return
+        self._debug_shots = n + 1
+        try:
+            import os
+            root = "/mnt/d/osrs-fleet/" if os.path.isdir("/mnt/d/osrs-fleet") else ""
+            d = f"{root}data/screenshots/fisher"
+            os.makedirs(d, exist_ok=True)
+            self.client.get_screenshot().save(f"{d}/{time.strftime('%m%d-%H%M%S')}-{what}.png")
+        except Exception:
+            self.log.debug("debug screenshot failed", exc_info=True)
+
     def _wait_while_walking(self, done, max_s: float = 25.0) -> bool:
         """After a click on something (maybe from far away, on the run): wait until
         `done()`, as long as the character still walks there (its tile changes); standing
@@ -655,17 +671,24 @@ class BotExecutor(_WoodcutterBot):
                     continue
             first = False
             # the "how many" box (it walks to the fire first)
-            opened = self._wait_while_walking(self._make_box_open)
+            # the "how many" box - or the cooking already going (it went on without the
+            # box: 3 "no cooking box" in a night while the fish got cooked anyway)
+            opened = self._wait_while_walking(lambda: self._make_box_open() or self.client.is_cooking)
             if not opened:
                 fails += 1
                 self.log.info(f"No cooking box after the fire click ({fails}/4)")
+                self._debug_shot("no-cook-box")
                 continue
+            already = self.client.is_cooking and not self._make_box_open()
             t = self.my_tile()
             if t and not self._fire_spot:
                 self._fire_spot = (t[0], t[1])
                 self.log.info(f"Fire spot: {t[0]}, {t[1]}")
-            time.sleep(random.uniform(0.3, 0.9))
-            keyboard.press_and_release("space")   # cook all (the box remembers "All")
+            if already:
+                self.log.info("Cooking started without the box")
+            else:
+                time.sleep(random.uniform(0.3, 0.9))
+                keyboard.press_and_release("space")   # cook all (the box remembers "All")
             self.note_action()
             # one click cooks every fish of the chosen kind: wait until that kind is gone
             # from the inventory (raw -> cooked / burnt) - no more clicks meanwhile. The

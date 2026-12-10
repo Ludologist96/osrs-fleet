@@ -819,7 +819,10 @@ class HumanMixin:
                 raise
             except Exception:
                 return False
-            near = [b for b in boxes if 25 <= math.hypot(b.get_center()[0] - px, b.get_center()[1] - py) <= max_px
+            # small targets (the fire, ~20 px) only from closer: from the top of the view it
+            # slid too much before the press (Dec 10: 3 misses in a night)
+            near = [b for b in boxes if 25 <= math.hypot(b.get_center()[0] - px, b.get_center()[1] - py)
+                    <= (max_px if max(b.width, b.height) >= 24 else min(max_px, 110))
                     and not b.contains(px, py)
                     and b.start_x > 30 and b.end_x < 482 and b.start_y > 30 and b.end_y < 305]
             if near:
