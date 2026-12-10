@@ -105,7 +105,11 @@ def disable_levelup_popup(win) -> dict:
     try:
         ln = _wait_line(win, "Interfaces", CATEGORIES)
         if not ln:
-            return {"ok": False, "error": "'Interfaces' not found in All Settings"}
+            # Tesseract can't read the small category buttons (Dec 11 2026: "HN", "jsplayl"...
+            # - the level-up pop-ups stayed on for every new account). Fixed layout: the
+            # Interfaces button is the 7th of the column (Activities 57 ... Warnings 239).
+            log.info("'Interfaces' not read: clicking its fixed place")
+            ln = {"x1": 30, "y1": 207, "x2": 86, "y2": 219}
         click_box(win, ln)
         time.sleep(random.uniform(0.7, 1.0))
         row = _wait_line(win, "pop-up notifications", SETTINGS_LIST, min_ratio=0.6)

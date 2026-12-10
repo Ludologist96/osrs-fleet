@@ -71,6 +71,10 @@ class BotConfig(HabitsConfig):
     # a log). The character steps aside after each fire; where a fire can't be lit (a fire
     # already there, a blocked tile) it walks a few tiles and tries again.
     burn_logs: BooleanParam = BooleanParam(False)
+    # Firemaking: light the logs once about this many are in the inventory (a new number
+    # each round), then all of them, then back to the trees (Igor, Dec 11 2026: 28 logs
+    # in one go meant long fire lines through other people's fires).
+    burn_at: RangeParam = RangeParam(8, 12)
     tinderbox: ItemParam = ItemParam("Tinderbox")
     fire_timeout: FloatParam = FloatParam(6.0)         # s for the log to leave the inventory (else: can't light here)
     fire_timeout_max: FloatParam = FloatParam(60.0)    # s kneeling until the fire catches (low level: long)
@@ -192,7 +196,7 @@ class BotExecutor(HumanMixin, Bot):
                 if self.check_inventory_full():
                     if self.cfg.drop_items.value and self.cfg.burn_logs.value:
                         # firemaking: light all logs once the inventory is full, then back to the trees
-                        self.log.info("Inventory is full. Lighting the logs...")
+                        self.log.info("Lighting the logs...")
                         self.burn_logs()
                         self._go_trees(max_tiles=2)
                         if self.check_inventory_full():  # some logs couldn't be lit: drop them
@@ -1698,6 +1702,17 @@ class BotExecutor(HumanMixin, Bot):
             self._last_used = used
             self.log.info(f"Inventory: {used}/28 slots used")
             if self.cfg.drop_items.value:
+                if self.cfg.burn_logs.value and used < 28:
+                    if getattr(self, "_burn_at", None) is None:
+                        lo, hi = self.cfg.burn_at.value
+                        self._burn_at = random.randint(int(lo), int(hi))
+                    logs = self.client.get_inv_items([self.cfg.log_type.name], min_confidence=0.9,
+                                                     verify_tab=False)
+                    if len(logs) >= self._burn_at:
+                        self.log.info(f"{len(logs)} logs (lighting at {self._burn_at})")
+                        self._burn_at = None  # a new number for the next round
+                        return True
+                    return False
                 return used >= 28
             # banking mode keeps the old rule (count of logs)
             logs = self.client.get_inv_items([self.cfg.log_type.name], min_confidence=0.9, verify_tab=False)
