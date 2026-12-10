@@ -312,6 +312,17 @@ def fit_window(n: int) -> bool:
         x, y, w, h = (int(g[k]) for k in ("X", "Y", "WIDTH", "HEIGHT"))
     except (KeyError, ValueError):
         return False
+    if w > 1000 or h > 700:
+        # maximized / stretched (Dec 11 2026: slot 4's RuneLite went 1280x781 in the middle of
+        # a run - the bot saw no trees for 3 min and stopped): back to the fixed-layout size
+        for cmd in (["xdotool", "windowstate", "--remove", "MAXIMIZED_VERT", "--remove", "MAXIMIZED_HORZ", wid],
+                    ["wmctrl", "-i", "-r", wid, "-b", "remove,maximized_vert,maximized_horz"],
+                    ["xdotool", "windowsize", wid, "804", "508"]):
+            try:   # a tool that isn't installed must not take the dashboard down
+                subprocess.run(cmd, env=env, capture_output=True, timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        x, y, w, h = -1, -1, 804, 508   # and centre it below
     if x >= 0 and y >= 0 and x + w <= SCREEN_W and y + h <= SCREEN_H:
         return False
     nx, ny = max(0, (SCREEN_W - w) // 2), max(0, (SCREEN_H - h) // 2)
