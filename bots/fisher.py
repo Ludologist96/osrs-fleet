@@ -608,7 +608,9 @@ class BotExecutor(_WoodcutterBot):
             for box in boxes[:3]:
                 refind = lambda p: self.box_near(self._fire_boxes(), p, 60)
                 if self.cfg.moving_aim.value:
-                    if self.world_click(box.get_point_within(), refind, ["cook"], double=False):
+                    # always read the mouse-over on the fire: a Draynor character often stands
+                    # on it and a click talked to him (3 of 6 trips, Dec 10)
+                    if self.world_click(box.get_point_within(), refind, ["cook"], need_hover=True, double=False):
                         self._after_fire_click(box)
                         return True
                     continue
