@@ -605,7 +605,11 @@ class BotExecutor(_WoodcutterBot):
                     time.sleep(random.uniform(0.1, 0.3))
             finally:
                 keyboard.release('shift')
-            time.sleep(random.uniform(0.7, 1.0))   # the game drops on its next tick
+            # the bot's screenshots include the mouse cursor: resting on the last slot it
+            # made that (empty) slot look full (Dec 10, slot 4,7 every trip) - move it
+            # off the inventory toward the game view first, as a player would
+            self._mouse_off_inventory()
+            time.sleep(random.uniform(0.5, 0.8))   # the game drops on its next tick
             still = {self.inv_slot(u).bounding_box[:2] for u in inventory.used_slots(self.client.get_screenshot())}
             left = [(r, t) for r, t in clicked if r.bounding_box[:2] in still]
             dropped += len(clicked) - len(left)
@@ -1064,13 +1068,18 @@ class BotExecutor(_WoodcutterBot):
             # the "how many" box (it walks to the fire first)
             # the "how many" box - or the cooking already going (it went on without the
             # box: 3 "no cooking box" in a night while the fish got cooked anyway)
-            opened = self._wait_while_walking(lambda: self._make_box_open() or self.client.is_cooking)
+            # "Cooking" in the plugin box alone isn't enough: it still shows for a few
+            # seconds after the previous kind finished, and the bot then skipped the box,
+            # waited, and clicked the fire a second time (Dec 10, every trip). Cooking going
+            # on = the box says so AND a raw fish has left the inventory since the click.
+            going = lambda: self.client.is_cooking and self._count_items(raw_names) < raw
+            opened = self._wait_while_walking(lambda: self._make_box_open() or going())
             if not opened:
                 fails += 1
                 self.log.info(f"No cooking box after the fire click ({fails}/4)")
                 self._debug_shot("no-cook-box")
                 continue
-            already = self.client.is_cooking and not self._make_box_open()
+            already = not self._make_box_open() and going()
             t = self.my_tile()
             if t and not self._fire_spot:
                 self._fire_spot = (t[0], t[1])
