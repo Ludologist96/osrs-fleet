@@ -279,7 +279,14 @@ cmd_jagex_login() {   # slot [minutes] : open the launcher, wait for "Play", sav
     # (whose environment holds the login) must survive long enough to be read - with the
     # default the whole unit died with the launcher: "closed before Play - no login saved"
     # (Dec 10 2026, slot 1, twice)
+    # its own temp folder per slot: the launcher downloads the game client under
+    # $TMPDIR/rs_hub, and a /tmp/rs_hub made by another slot's user blocked every other
+    # slot ("EACCES: permission denied, mkdir '/tmp/rs_hub/downloads/runelite'" -> Play
+    # failed, no login saved; Dec 10 2026, slot 1 after slot 8 had logged in)
+    [ -d "/home/bot$n/.cache" ] || install -d -o "bot$n" -g "bot$n" "/home/bot$n/.cache"
+    install -d -m 700 -o "bot$n" -g "bot$n" "/home/bot$n/.cache/jx-tmp"
     systemd-run --unit="osrs-jagex-$n" --uid="bot$n" --gid="bot$n" -p KillMode=process \
+        --setenv=TMPDIR="/home/bot$n/.cache/jx-tmp" \
         --setenv=DISPLAY=":$n" --setenv=APPIMAGE_EXTRACT_AND_RUN=1 --setenv=MALLOC_ARENA_MAX=2 \
         "$JAGEX_DIR/AppRun" --no-sandbox --disable-gpu --password-store=basic >/dev/null
     echo "Jagex Launcher open on slot $n's screen. Log in, choose the character, press Play."
