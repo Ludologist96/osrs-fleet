@@ -308,26 +308,6 @@ class BotExecutor(_WoodcutterBot):
         self._last_offsets = offsets
         return out
 
-    def _calibrate_grid(self) -> None:
-        """Measure where the items really sit relative to the slot grid (median offset of
-        the item pictures found) and move the grid there for this run (Dec 10: 12 px off
-        on the fleet - drop clicks hit neighbouring items, the rod got dropped)."""
-        self._classify()
-        offs = getattr(self, "_last_offsets", [])
-        if not offs:
-            self.log.info("Inventory grid: no item picture found to measure it")
-            return
-        xs = sorted(o[0] for o in offs)
-        ys = sorted(o[1] for o in offs)
-        dx, dy = xs[len(xs) // 2], ys[len(ys) // 2]
-        if abs(dx) <= 1 and abs(dy) <= 1:
-            self.log.info("Inventory grid: items sit on the grid")
-            return
-        o = inventory.shift_origin(inventory.ORIGIN[0] - inventory.BASE_ORIGIN[0] + dx,
-                                   inventory.ORIGIN[1] - inventory.BASE_ORIGIN[1] + dy)
-        self.log.info(f"Inventory grid: items sit {dx:+d},{dy:+d} px off the grid "
-                      f"({len(offs)} items) - grid moved to {o}")
-
     def _masked_icons(self, names):
         """[(name, rgb template, 3-channel mask, pixels)] for _classify (cached)."""
         import numpy as np
@@ -450,7 +430,6 @@ class BotExecutor(_WoodcutterBot):
         """The slots the gear sits in = the used slots at the start that aren't surely a fish
         (_classify). These slots are never dropped; one of them going empty = out of
         supplies (the last feather used)."""
-        self._calibrate_grid()
         sc = self.client.get_screenshot()
         used = {self.inv_slot(u).bounding_box[:2] for u in inventory.used_slots(sc)}
         seen = self._classify(sc)

@@ -1704,6 +1704,17 @@ class UISectors:
             match_br.end_y,
             confidence=(match_br.confidence + match_tl.confidence)/2
         )
+
+        # the inventory slot grid follows the side panel (Dec 2026: the fleet's window grab
+        # got 8 px wider on the left and every bot's inventory clicks were 8 px off)
+        try:
+            from core import inventory
+            from core.logger import get_logger
+            shift = inventory.calibrate(sc)
+            get_logger("Inventory").info(
+                f"Inventory grid: {'side panel not found, grid left at ' + str(inventory.ORIGIN) if shift is None else f'side panel offset {shift[0]:+d},{shift[1]:+d} -> slot 1 at {inventory.ORIGIN}'}")
+        except Exception:
+            get_logger("Inventory").warning("Inventory grid calibration failed", exc_info=True)
     
 
 class ToolplaneContext:

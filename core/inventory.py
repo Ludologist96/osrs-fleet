@@ -70,13 +70,40 @@ def changed_slots(before, sc: Image.Image, min_px: int = 6, diff: int = 40) -> l
     return out
 
 
+# The bottom tab bar under the inventory, cut from a window grab where ORIGIN was right
+# (804x508, Oct 2026), at this top-left. Since Dec 2026 the fleet's window grab is 820x518
+# (the window frame is included) and the whole side panel sits 8 px further right - the
+# slot grid was 8 px off for every bot (clicks near a slot's left edge hit the item to
+# the left: the fisher dropped its rod). calibrate() finds the bar and moves the grid.
+ANCHOR_FILE = "data/ui/inventory-anchor.png"
+ANCHOR_AT = (545, 470)
+_anchor = None
+
+
+def calibrate(sc: Image.Image, min_conf: float = 0.9):
+    """Find the bottom tab bar in a window screenshot and move the slot grid by the same
+    amount. Returns (dx, dy) or None when the bar isn't found (grid left as it is)."""
+    global _anchor
+    import cv2
+    import numpy as np
+    if _anchor is None:
+        _anchor = np.asarray(Image.open(ANCHOR_FILE).convert("RGB"))
+    a = np.asarray(sc.convert("RGB"))
+    if a.shape[0] < _anchor.shape[0] or a.shape[1] < _anchor.shape[1]:
+        return None
+    r = cv2.matchTemplate(a, _anchor, cv2.TM_CCOEFF_NORMED)
+    _, mx, _, loc = cv2.minMaxLoc(r)
+    if mx < min_conf:
+        return None
+    dx, dy = loc[0] - ANCHOR_AT[0], loc[1] - ANCHOR_AT[1]
+    shift_origin(dx, dy)
+    return dx, dy
+
+
 def shift_origin(dx: int, dy: int) -> tuple[int, int]:
     """Move the slot grid by (dx, dy) from the base ORIGIN, for this bot process.
-    Dec 10 2026: on the fleet the items sat 12 px right / ~6 px down of the grid (the bot's
-    window grab includes the window frame), so inventory clicks near a slot's left edge
-    could land on the neighbouring item. A bot that can measure the real offset (item
-    pictures matched in their slots) calls this once; everything that reads ORIGIN
-    (used_slots, HumanMixin.inv_slot / click_inv, snapshot) follows."""
+    Everything that reads ORIGIN (used_slots, HumanMixin.inv_slot / click_inv, snapshot)
+    follows. Called by calibrate()."""
     global ORIGIN
     ORIGIN = (BASE_ORIGIN[0] + int(dx), BASE_ORIGIN[1] + int(dy))
     return ORIGIN
