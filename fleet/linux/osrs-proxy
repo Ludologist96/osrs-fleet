@@ -368,10 +368,12 @@ def import_list(slots: list[int], forget: bool, path: str | None, prefer: str = 
         # (some providers give SOCKS5 one port up). Keep the first one that reaches the game.
         tries = [f"http://{auth}{host}:{port}", f"socks5://{auth}{host}:{port}",
                  f"socks5://{auth}{host}:{port + 1}"]
-        if prefer == "socks5":
-            # Dec 10 2026: HTTP-type slots passed the test but RuneLite hung at "Connecting
-            # to server..." (and its start-up download timed out) - SOCKS5 slots were fine
-            tries = tries[1:] + tries[:1]
+        if prefer != "http":
+            # Dec 10 2026 (IPRoyal): HTTP on the list's port (12323) - and SOCKS5 on that same
+            # port - passed the test right after setup, then within minutes web traffic
+            # stalled (RuneLite hung at its loading window / "Connecting to server...").
+            # SOCKS5 one port up (12324) stayed stable on every slot: try it first.
+            tries = [tries[2], tries[1], tries[0]]
         good = None
         for url in tries:
             set_url(n, url)
@@ -426,7 +428,7 @@ def main():
         elif a[:1] == ["test"] and len(a) == 2:
             r = test(int(a[1]))
         elif a[:1] == ["import"]:
-            rest, forget, path, spec, prefer = a[1:], False, None, "", ""
+            rest, forget, path, spec, prefer = a[1:], False, None, "", "socks5"
             while rest:
                 x = rest.pop(0)
                 if x == "--forget":
@@ -435,6 +437,8 @@ def main():
                     path = rest.pop(0)
                 elif x == "--socks5":
                     prefer = "socks5"
+                elif x == "--http":
+                    prefer = "http"
                 else:
                     spec = x
             r = import_list(parse_slots(spec) if spec else [], forget, path, prefer)
