@@ -426,11 +426,16 @@ class BotExecutor(_WoodcutterBot):
         supplies (the last feather used)."""
         sc = self.client.get_screenshot()
         used = {self.inv_slot(u).bounding_box[:2] for u in inventory.used_slots(sc)}
-        fish = set()
-        for slots in self._inv_kinds().values():
-            fish |= {s.bounding_box[:2] for s in slots}
+        seen = self._classify(sc)
+        fish_names = {n.lower() for n in (self._list("raw_fish") + self._list("cooked_items")
+                                          + self._list("burnt_items"))}
+        fish = {k for k, (name, _, _) in seen.items() if name.lower() in fish_names}
         self._gear_slots = used - fish
-        self.log.info(f"Gear in {len(self._gear_slots)} slot(s); {len(used & fish)} fish already in the inventory")
+        named = sorted({name for k, (name, _, _) in seen.items() if k in self._gear_slots})
+        unknown = len([k for k in self._gear_slots if k not in seen])
+        self.log.info(f"Gear in {len(self._gear_slots)} slot(s) ({', '.join(named) or 'none recognised'}"
+                      f"{f' + {unknown} unread (feather stack?)' if unknown else ''}); "
+                      f"{len(fish)} fish already in the inventory")
 
     def _out_of_supplies(self) -> bool:
         """A gear slot went empty (the last feather used) or the chat says so: stop the run,
@@ -457,19 +462,22 @@ class BotExecutor(_WoodcutterBot):
 
     def drop_logs(self):
         """(name kept for the woodcutter's code) Shift-drop every used slot except the gear
-        slots, row by row like a player (sometimes a row right-to-left)."""
+        slots found at the start (rod + feathers), row by row like a player (sometimes a
+        row right-to-left)."""
         from core.osrs_client import ToolplaneTab
         sc = self.client.get_screenshot()
         if self.client.toolplane.get_active_tab(sc) != ToolplaneTab.INVENTORY.value:
             self.client.click_toolplane(ToolplaneTab.INVENTORY)
             time.sleep(random.uniform(0.3, 0.5))
             sc = self.client.get_screenshot()
-        # only slots surely holding a fish, never a gear slot (the rod / feathers) - an
-        # unknown slot is left alone
-        to_drop = [slot for k, (name, _, slot) in self._classify(sc).items()
-                   if name.lower() in {n.lower() for n in (self._list("raw_fish") + self._list("cooked_items")
-                                                          + self._list("burnt_items"))}
-                   and k not in self._gear_slots]
+        # Igor (Dec 10): find the gear at the start, then drop everything else
+        if self._gear_slots:
+            to_drop = [self.inv_slot(u) for u in inventory.used_slots(sc)
+                       if self.inv_slot(u).bounding_box[:2] not in self._gear_slots]
+        else:   # gear unknown: only what is surely a fish
+            to_drop = [slot for name, _, slot in self._classify(sc).values()
+                       if name.lower() in {n.lower() for n in (self._list("raw_fish") + self._list("cooked_items")
+                                                              + self._list("burnt_items"))}]
         if not to_drop:
             self.log.warning("Nothing to drop")
             return
@@ -496,7 +504,7 @@ class BotExecutor(_WoodcutterBot):
             finally:
                 keyboard.release('shift')
             time.sleep(random.uniform(0.7, 1.0))   # the game drops on its next tick
-            still = set(self._classify().keys())
+            still = {self.inv_slot(u).bounding_box[:2] for u in inventory.used_slots(self.client.get_screenshot())}
             left = [(r, t) for r, t in clicked if r.bounding_box[:2] in still]
             dropped += len(clicked) - len(left)
             if not left:
