@@ -730,7 +730,28 @@ class BotExecutor(HumanMixin, Bot):
             self.log.warning(f"{left} log(s) left in the inventory after banking")
         self._last_used = None
         self._close_bank()
+        self._make_sure_bank_closed()
         return True
+
+    def _make_sure_bank_closed(self) -> None:
+        """The bank window covers the World Location panel: no tile = still open, even when
+        the bank check says closed (Dec 10, GE: after "Deposit inventory" it stayed open, the
+        bot couldn't read where it was, didn't walk back and looked for trees at the bank -
+        21 waits in a 30-min run). X button, else Escape."""
+        from core.bank import BANK_CLOSE
+        for i in range(3):
+            if self.my_tile() is not None:
+                return
+            try:
+                btn = self.client.find_in_window(BANK_CLOSE, min_scale=1, max_scale=1)
+                if btn.confidence > 0.8:
+                    self.log.info("The bank is still open: closing it")
+                    self.client.click(btn)
+                else:
+                    keyboard.press_and_release("esc")
+            except Exception:
+                self.log.debug("bank close failed", exc_info=True)
+            time.sleep(random.uniform(0.6, 0.9))
 
     def _close_bank(self) -> None:
         """Close the bank window if it is open (it covers the tile panel and the trees:
@@ -1000,8 +1021,18 @@ class BotExecutor(HumanMixin, Bot):
         A tree that never starts (wrong kind, blocked) is skipped for the next one."""
         skip: list = []
         for _ in range(self.cfg.trees_per_color.value):
-            boxes = [b for b in self._tree_boxes(color)
-                     if not any(b.contains(*s.get_center()) or s.contains(*b.get_center()) for s in skip)]
+            sc = self.client.get_screenshot()
+            used0 = len(inventory.used_slots(sc))
+            if used0 >= 28:
+                # a full inventory can't chop (Dec 10: 4-6 tree clicks with 28/28 before the
+                # bank trip): back to the main loop, which banks / drops
+                self.log.info("Inventory is full: no more tree clicks")
+                return True
+            # trees well inside the view: one cut off at the top edge was lost between the
+            # looks ("target gone" at y 20)
+            boxes = [b for b in self._tree_boxes(color, sc)
+                     if not any(b.contains(*s.get_center()) or s.contains(*b.get_center()) for s in skip)
+                     and 30 <= b.get_center()[1] and b.get_center()[0] <= 495 and b.height >= 20]
             if not boxes:
                 return False
             target = boxes[0] if len(boxes) == 1 or random.random() < 0.75 else boxes[1]
@@ -1020,7 +1051,19 @@ class BotExecutor(HumanMixin, Bot):
                 self._wiggle(b.get_center())
                 return self.world_click(b.get_point_within(), refind, [w.lower() for w in self._tree_words()])
 
-            if self.click_and_confirm(do_click, lambda: self.client.is_woodcutting, "Tree", tries=2,
+            # the click worked = chopping started OR a new log is already in the inventory: a
+            # normal tree often falls after one log before the Woodcutting box shows - then
+            # it was counted as a miss and the next click found the tree gone (Dec 10: most
+            # of the 35 "failed" clicks of the GE test run)
+            def started():
+                if self.client.is_woodcutting:
+                    return True
+                try:
+                    return len(inventory.used_slots(self.client.get_screenshot())) > used0
+                except Exception:
+                    return False
+
+            if self.click_and_confirm(do_click, started, "Tree", tries=2,
                                       settle=2.0, max_wait=self.cfg.chop_start_timeout.value):
                 self.micro_idle()
                 wait = random.uniform(1.0, 2.0)
