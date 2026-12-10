@@ -257,8 +257,20 @@ class BotExecutor(_WoodcutterBot):
 
     # ------------------------------------------------------------------ inventory
     def _inv_full(self) -> bool:
+        from core import random_events
         try:
-            n = len(inventory.used_slots(self.client.get_screenshot()))
+            sc = self.client.get_screenshot()
+            # RuneLite's green random-event flash makes every slot look full (Dec 10: an
+            # inventory of 8 raw fish read as full and got dropped uncooked) - not now
+            if random_events.flashing(sc):
+                return False
+            n = len(inventory.used_slots(sc))
+            if n >= self.cfg.inv_full_at.value:
+                time.sleep(random.uniform(0.25, 0.4))   # confirm on a second look
+                sc = self.client.get_screenshot()
+                if random_events.flashing(sc):
+                    return False
+                n = len(inventory.used_slots(sc))
         except Exception:
             return False
         if self._last_used is not None and n > self._last_used:
@@ -1053,6 +1065,14 @@ class BotExecutor(_WoodcutterBot):
             # on = the box says so AND a raw fish has left the inventory since the click.
             going = lambda: self.client.is_cooking and self._count_items(raw_names) < raw
             opened = self._wait_while_walking(lambda: self._make_box_open() or going())
+            if not opened:
+                # a click on the run: the character arrives, then the first fish takes a
+                # few ticks - give it that time before calling it a miss (Dec 10: every
+                # trip clicked the fire a second time here)
+                end = time.time() + 4.0
+                while not opened and time.time() < end and not self.terminate:
+                    time.sleep(random.uniform(0.25, 0.4))
+                    opened = self._make_box_open() or going()
             if not opened:
                 fails += 1
                 self.log.info(f"No cooking box after the fire click ({fails}/4)")

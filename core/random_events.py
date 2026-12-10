@@ -362,6 +362,8 @@ class RandomEventWatcher:
                 time.sleep(0.15)
         else:
             return None
+        if menu.width < 20 or menu.height < 25:
+            return None   # not a real menu (Dec 10: a sliver crashed the crop below)
         n = max(1, round((menu.height - 19) / 15))
         lines = []
         for i in range(n):
