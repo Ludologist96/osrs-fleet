@@ -431,11 +431,54 @@ class BotExecutor(_WoodcutterBot):
                                           + self._list("burnt_items"))}
         fish = {k for k, (name, _, _) in seen.items() if name.lower() in fish_names}
         self._gear_slots = used - fish
+        self._confirm_gear(seen)
         named = sorted({name for k, (name, _, _) in seen.items() if k in self._gear_slots})
         unknown = len([k for k in self._gear_slots if k not in seen])
         self.log.info(f"Gear in {len(self._gear_slots)} slot(s) ({', '.join(named) or 'none recognised'}"
                       f"{f' + {unknown} unread (feather stack?)' if unknown else ''}); "
                       f"{len(fish)} fish already in the inventory")
+
+    def _confirm_gear(self, seen: dict) -> None:
+        """Igor (Dec 10): make sure by the mouse-over. Rest the mouse on each slot it would
+        keep and read the text ("Use Fly fishing rod", "Use Feather"). A slot whose text
+        names none of the gear is not gear (it gets dropped with the fish); a slot whose
+        text can't be read twice stays kept (never drop what might be the rod)."""
+        words = []
+        gear = self.PLACES[self.place]["gear"] if self.place else self._list("keep_items")
+        for item in gear:
+            w = item.lower().split()[-1]          # "rod", "feather", "net"
+            words.append(w[:-1] if w.endswith("s") else w)
+        if not words or not self._gear_slots:
+            return
+        found = {}
+        for key in sorted(self._gear_slots, key=lambda k: (k[1], k[0])):
+            slot = self.inv_slot(MatchResult(key[0], key[1], key[0] + inventory.SLOT[0],
+                                             key[1] + inventory.SLOT[1]))
+            said = None
+            for _ in range(2):
+                self.move_inv(slot)
+                time.sleep(random.uniform(0.18, 0.32))
+                texts = [t.lower() for t in self.client.get_hover_texts() if t]
+                if any(t.strip() for t in texts):
+                    said = next((w for w in words if self._hover_has(w)), "")
+                    break
+            if said is None:
+                self.log.info(f"Gear check: slot {self._slot_name(key)} mouse-over unreadable - keeping it")
+            elif said:
+                found[key] = said
+            else:
+                self.log.info(f"Gear check: slot {self._slot_name(key)} is not gear ({texts}) - it will be dropped")
+                self._gear_slots.discard(key)
+        self.log.info("Gear check (mouse-over): " + (", ".join(
+            f"{w} in slot {self._slot_name(k)}" for k, w in found.items()) or "nothing confirmed"))
+        missing = [w for w in words if w not in found.values()]
+        if missing and self.place:
+            self.log.warning(f"Gear check: no {', '.join(missing)} confirmed by the mouse-over")
+
+    @staticmethod
+    def _slot_name(key) -> str:
+        return (f"{(key[0] - inventory.ORIGIN[0]) // inventory.STEP[0] + 1},"
+                f"{(key[1] - inventory.ORIGIN[1]) // inventory.STEP[1] + 1}")
 
     def _out_of_supplies(self) -> bool:
         """A gear slot went empty (the last feather used) or the chat says so: stop the run,
