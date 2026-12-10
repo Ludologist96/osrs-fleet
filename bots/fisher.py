@@ -1,7 +1,10 @@
-"""F2P net fishing (shrimps / anchovies), cooking on a fire and banking.
+"""F2P fishing: net (shrimps / anchovies) or fly fishing (trout / salmon), cooking on a fire,
+then banking or dropping.
 
 Built Dec 2026 for Draynor Village (net spots by the willows, a permanent fire by the bank,
-Draynor bank). Works anywhere with a net spot, a marked fire and a known F2P bank close by.
+Draynor bank). Dec 10 2026: Barbarian Village fly fishing (rod + feathers, the permanent fire
+west of the spots, cook + DROP - the bank is far). The place it starts at (PLACES) decides
+the fish, the gear and bank vs drop, so the same settings work at both.
 
 The player, second by second:
   - click the nearest fishing spot (RuneLite's Fishing plugin draws its tile in cyan; the
@@ -96,21 +99,43 @@ class BotConfig(HabitsConfig):
 
 class BotExecutor(_WoodcutterBot):
     name: str = "Fisher Bot"
-    description: str = "Net fishing (shrimps/anchovies), cooks on a fire, banks the fish"
+    description: str = "Net / fly fishing, cooks on a fire, banks or drops the fish"
     tier: str = "B"
     instructions: str = """
-    F2P net fishing. Start at the net fishing spots with a small fishing net (Draynor Village:
-    by the willows). Mark the fire with Object Markers in the fire colour (magenta) once.
+    F2P net fishing (Draynor: small fishing net, banks) or fly fishing (Barbarian Village:
+    fly fishing rod + feathers, drops after cooking). Start at the spots. Mark the fire with Object Markers in the fire colour (magenta) once.
     When the inventory is full it cooks everything on the fire, banks cooked and burnt fish
     (keeps the net) and walks back. The launcher turns on the Fishing plugin's spot tiles
     and highlights the bankers.
     """
 
     PLAYER_PT = (260, 168)
-    # F2P net spots: a land tile right by them (walked to when no spot is in view and the
-    # character hasn't fished yet this run, e.g. it starts by the trees or the bank)
-    # (only Draynor checked so far - add others once seen in the game)
-    KNOWN_SPOT_AREAS = {"Draynor": (3089, 3229)}
+    # F2P fishing places. "spot" = a land tile right by the spots (walked to when no spot
+    # is in view and it hasn't fished yet this run). The place nearest to the start tile
+    # adds its fish / gear / mouse-over words to the settings (in memory only) and decides
+    # bank or drop - Igor: Barbarian Village = cook on the fire, then drop (Dec 10 2026).
+    PLACES = {
+        "Draynor": {"spot": (3089, 3229), "drop": False,
+                    "gear": ["Small fishing net"], "raw": ["Raw shrimps", "Raw anchovies"],
+                    "cooked": ["Shrimps", "Anchovies"], "burnt": ["Burnt shrimp", "Burnt fish"],
+                    "hover": []},
+        # fly fishing (left-click "Lure"; never "Bait"); the spot tile = where Igor parked
+        # the test account on Dec 10 (3108,3433, region 12341); the fire is at 3106,3432
+        "Barbarian Village": {"spot": (3108, 3433), "fire": (3107, 3432), "drop": True,
+                              # the two spot areas (minimap fishing icons, Dec 10): by the fire
+                              # and ~8 tiles south by the bridge; sometimes one has no spot -
+                              # then it runs to the other (_try_other_spots)
+                              "spots": [(3109, 3433), (3104, 3426)],
+                              "gear": ["Fly fishing rod", "Feather"], "raw": ["Raw trout", "Raw salmon"],
+                              "cooked": ["Trout", "Salmon"], "burnt": ["Burnt fish"],
+                              "hover": ["Lure", "Lure Fishing"]},
+    }
+    KNOWN_SPOT_AREAS = {k: v["spot"] for k, v in PLACES.items()}
+    PLACE_MAX_TILES = 40
+    # chat lines when a fishing click took (net / rod / fly fishing)
+    FISH_START_CHAT = ["cast out your", "attempt to catch"]
+    # chat lines when the bait / feathers ran out (exact text to be confirmed live)
+    NO_SUPPLY_CHAT = ["any feathers", "feathers left", "dont have any bait", "need some fishing bait"]
 
     def __init__(self, config: BotConfig, user=''):
         # not the woodcutter's __init__ (tree settings): the parts its bank code needs
@@ -125,17 +150,32 @@ class BotExecutor(_WoodcutterBot):
                              self.cfg.start_zoom_in.value)
         self._last_used = None
         self._fire_spot = self._parse_tile(self.cfg.fire_tile.value)
-        if not self.cfg.drop_items.value:
+        self.place = None          # name of the PLACES entry it fishes at
+        self._gear_slots = set()   # inventory slots that held the gear at the start
+        self.exit_reason = None
+        if not self.cfg.drop_items.value:  # (before the place is known)
             self.bank = BankInterface(self.client, self.client.item_db)
 
     # ------------------------------------------------------------------ main loop
     def start(self):
         self.log.info(f"Starting Fisher Bot ({'cook + ' if self.cfg.cook.value else ''}"
-                      f"{'drop' if self.cfg.drop_items.value else 'bank'})")
+                      f"{'drop' if self._dropping() else 'bank'})")
         self.human_init()
         self.set_activity("working")
-        if not self.cfg.drop_items.value:
+        try:
+            self._setup_place()
+        except ScriptTerminationException:
+            return
+        except Exception:
+            self.log.warning("Couldn't work out the fishing place", exc_info=True)
+        if not self._dropping():
             self._close_bank()
+        try:
+            self._remember_gear()
+        except ScriptTerminationException:
+            return
+        except Exception:
+            self.log.warning("Couldn't read the gear slots", exc_info=True)
         try:
             self.remember_home()
             if str(self.cfg.home_tile.value or "").strip():
@@ -155,6 +195,8 @@ class BotExecutor(_WoodcutterBot):
                     self._handle_catch()
                     self.set_activity("working")
                 if not self._fishing():
+                    if self._out_of_supplies():
+                        return
                     if self.fished_once:
                         self.note_action()
                         self.maybe_camera_fidget()
@@ -163,6 +205,7 @@ class BotExecutor(_WoodcutterBot):
                         self.set_activity("working")
                         self.click_spot()
                         self.spot_waits = 0
+                        self.__dict__.pop("_spots_tried", None)
                         self.fished_once = True
                     except ScriptTerminationException:
                         raise
@@ -176,13 +219,15 @@ class BotExecutor(_WoodcutterBot):
                         if self.spot_waits > self.cfg.max_spot_waits.value:
                             self.log.error(f"No fishing spot for {self.spot_waits} tries in a row. Stopping.")
                             return
-                        if not self.cfg.drop_items.value and self.my_tile() is None:
+                        if not self._dropping() and self.my_tile() is None:
                             self._make_sure_bank_closed()   # an open bank hides everything
                         if self._go_trees(max_tiles=4):  # walked off: back to the spot first
                             continue
                         if self._to_known_spots():
                             continue
-                        if self.cfg.camera_search.value and self.spot_waits >= 2:
+                        if self._try_other_spots():   # the spot moved out of view
+                            continue
+                        if self.cfg.camera_search.value and self.spot_waits >= 3:
                             self.camera.search(self.cfg.camera_search_time.value, self.spot_waits - 1)
                         wait = self.cfg.spot_wait.choose()
                         self.log.info(f"No fishing spot ({e}); waiting {wait:.1f}s "
@@ -206,7 +251,7 @@ class BotExecutor(_WoodcutterBot):
                 if self.consecutive_failures > self.cfg.max_retries.value:
                     self.log.critical(f"Failed {self.consecutive_failures} times in a row. Exiting.")
                     return
-                if not self.cfg.drop_items.value:
+                if not self._dropping():
                     self._close_bank()
                 time.sleep(3)
 
@@ -221,33 +266,96 @@ class BotExecutor(_WoodcutterBot):
         self._last_used = n
         return n >= self.cfg.inv_full_at.value
 
-    def _inv_kinds(self) -> dict:
-        """{item name: [slot boxes]} for the fish items: every slot gets the ONE name whose icon
-        matches it best. Raw shrimps and cooked shrimps look alike (at 0.9 the cooked ones
-        counted as raw and it kept clicking the fire with nothing left to cook), and raw
-        shrimps / raw anchovies matched the same slots."""
-        from core import tools
-        names = (list(self.cfg.raw_fish.value) + list(self.cfg.cooked_items.value)
-                 + list(self.cfg.burnt_items.value))
-        sc = self.client.get_screenshot()
-        used = {self.inv_slot(u).bounding_box[:2] for u in inventory.used_slots(sc)}
-        tp = self.client.sectors.toolplane
-        crop = tp.crop_in(sc)
-        best: dict = {}
-        for name in names:
-            itm = self.client.item_db.get_item(name)
-            if not itm or not itm.icon:
-                continue
-            for m in tools.find_subimages(crop, itm.icon, min_confidence=0.88):
-                m = m.transform(tp.start_x, tp.start_y)
-                key = self.inv_slot(m).bounding_box[:2]
-                if key not in used:   # empty slots match the dark "Burnt fish" at ~0.82
+    # masked match (only the item's own pixels) per inventory slot: mean squared difference
+    # per pixel; the right item scores ~35, any other item 600+ (Dec 10, Barbarian Village)
+    SLOT_MATCH_MAX = 350.0
+
+    def _classify(self, sc=None) -> dict:
+        """{slot key (x, y): (name, score, slot box)} for every used slot whose picture is
+        surely one of the fish or gear items. The plain template match was too weak here:
+        the fly fishing rod scored 0.72 on its own slot and its slot read as a raw trout
+        (0.83) - the drop then threw the rod away (Dec 10). Masked matching only compares
+        the item's own pixels: rod 0.99 / ~38 px error, trout ~35, wrong items 600+. Slots
+        that match nothing well (a feather stack - its number covers the icon - or a random
+        event item) are left out: never dropped as fish."""
+        import cv2
+        import numpy as np
+        sc = sc or self.client.get_screenshot()
+        names = (self._list("raw_fish") + self._list("cooked_items") + self._list("burnt_items")
+                 + self._list("keep_items"))
+        tpl = self._masked_icons(names)
+        a = np.asarray(sc.convert("RGB"))
+        out = {}
+        for u in inventory.used_slots(sc):
+            slot = self.inv_slot(u)
+            x0, y0, x1, y1 = slot.bounding_box
+            crop = a[max(0, y0 - 4):y1 + 4, max(0, x0 - 4):x1 + 4]
+            best = (None, 1e9)
+            for name, t, m, npx in tpl:
+                if crop.shape[0] < t.shape[0] or crop.shape[1] < t.shape[1]:
                     continue
-                if key not in best or m.confidence > best[key][1]:
-                    best[key] = (name, m.confidence, self.inv_slot(m))
+                r = cv2.matchTemplate(crop, t, cv2.TM_SQDIFF, mask=m)
+                score = float(r.min()) / npx
+                if score < best[1]:
+                    best = (name, score)
+            if best[0] and best[1] <= self.SLOT_MATCH_MAX:
+                out[(x0, y0)] = (best[0], best[1], slot)
+        return out
+
+    def _masked_icons(self, names):
+        """[(name, rgb template, 3-channel mask, pixels)] for _classify (cached)."""
+        import numpy as np
+        cache = self.__dict__.setdefault("_mask_cache", {})
+        out = []
+        for name, icon in self._icons(names):
+            key = (name, id(icon))
+            if key not in cache:
+                arr = np.asarray(icon.convert("RGBA"))
+                m = (arr[:, :, 3] > 0).astype(np.uint8) * 255
+                npx = max(1.0, float((m > 0).sum()) * 3)
+                cache[key] = (name, np.ascontiguousarray(arr[:, :, :3]),
+                              np.ascontiguousarray(np.dstack([m, m, m])), npx)
+            out.append(cache[key])
+        return out
+
+    def _inv_kinds(self) -> dict:
+        """{fish name: [slot boxes]}: the slots _classify reads surely as a raw / cooked /
+        burnt fish (gear and unknown slots left out)."""
+        fish = {n.lower() for n in (self._list("raw_fish") + self._list("cooked_items")
+                                    + self._list("burnt_items"))}
         out: dict = {}
-        for name, _, slot in best.values():
-            out.setdefault(name, []).append(slot)
+        for name, _, slot in self._classify().values():
+            if name.lower() in fish:
+                out.setdefault(name, []).append(slot)
+        return out
+
+    def _icons(self, names):
+        """(name, icon) for every F2P item with each name: "Burnt fish" is several items with
+        different pictures (burnt trout/salmon is not burnt anchovies), the item DB's name
+        lookup gives only one of them."""
+        cache = self.__dict__.setdefault("_icon_cache", {})
+        out = []
+        for name in names:
+            if name not in cache:
+                icons = []
+                try:
+                    found = self.client.item_db.search_items(name, limit=40) or {}
+                    same = [i for i in found.values() if i.name.lower() == name.lower()]
+                    same = [i for i in same if not getattr(i, "noted", False)] or same
+                    f2p = [i for i in same if not getattr(i, "members", False)] or same
+                except Exception:
+                    f2p = []
+                if not f2p:
+                    itm = self.client.item_db.get_item(name)
+                    f2p = [itm] if itm else []
+                for itm in f2p:
+                    try:
+                        if itm.icon:
+                            icons.append(itm.icon)
+                    except Exception:
+                        pass
+                cache[name] = icons
+            out += [(name, ic) for ic in cache[name]]
         return out
 
     def _count_items(self, names) -> int:
@@ -268,9 +376,9 @@ class BotExecutor(_WoodcutterBot):
                 raise
             except Exception:
                 self.log.error("Cooking failed", exc_info=True)
-        if self.cfg.drop_items.value:
+        if self._dropping():
             self.set_activity("dropping")
-            self.drop_logs()  # woodcutter's: everything but keep_items, shift-click
+            self.drop_logs()  # everything but the gear slots, shift-click
             self._go_trees(max_tiles=self.cfg.home_max_tiles.value)
         elif not self.bank_trip():
             self.log.error("Banking failed twice in a row. Stopping.")
@@ -278,6 +386,132 @@ class BotExecutor(_WoodcutterBot):
             self.control.terminate = True
         self._last_used = None
         self.maybe_walk_away()
+
+    # ------------------------------------------------------------------ place + gear
+    def _setup_place(self) -> None:
+        """The place nearest to the start tile adds its fish, gear and mouse-over words to the
+        settings (in memory, nothing saved) and decides bank vs drop."""
+        t = self.my_tile()
+        if not t:
+            self.log.info("Fishing place: unknown (no tile) - using the settings as they are")
+            return
+        name, pl = min(self.PLACES.items(), key=lambda kv: math.hypot(kv[1]["spot"][0] - t[0],
+                                                                       kv[1]["spot"][1] - t[1]))
+        d = math.hypot(pl["spot"][0] - t[0], pl["spot"][1] - t[1])
+        if d > self.PLACE_MAX_TILES:
+            self.log.info(f"Fishing place: none known near {t[0]},{t[1]} - using the settings as they are")
+            return
+        self.place = name
+        self._extra = {"keep_items": pl["gear"], "raw_fish": pl["raw"], "cooked_items": pl["cooked"],
+                       "burnt_items": pl["burnt"], "spot_hover": pl["hover"]}
+        self._drop_mode = pl["drop"]
+        self.log.info(f"Fishing place: {name} ({d:.0f} tiles away) - "
+                      f"{'cook + drop' if self._dropping() else 'bank'}; gear {', '.join(pl['gear'])}")
+
+    def _list(self, field: str) -> list:
+        """A list setting plus what the fishing place adds (in memory only: the config
+        objects are shared, and Draynor must not inherit Barbarian Village's drop mode)."""
+        out = list(getattr(self.cfg, field).value)
+        for item in getattr(self, "_extra", {}).get(field, []):
+            if item.lower() not in [x.lower() for x in out]:
+                out.append(item)
+        return out
+
+    def _dropping(self) -> bool:
+        return bool(self.cfg.drop_items.value or getattr(self, "_drop_mode", False))
+
+    def _remember_gear(self) -> None:
+        """The slots the gear sits in = the used slots at the start that aren't surely a fish
+        (_classify). These slots are never dropped; one of them going empty = out of
+        supplies (the last feather used)."""
+        sc = self.client.get_screenshot()
+        used = {self.inv_slot(u).bounding_box[:2] for u in inventory.used_slots(sc)}
+        fish = set()
+        for slots in self._inv_kinds().values():
+            fish |= {s.bounding_box[:2] for s in slots}
+        self._gear_slots = used - fish
+        self.log.info(f"Gear in {len(self._gear_slots)} slot(s); {len(used & fish)} fish already in the inventory")
+
+    def _out_of_supplies(self) -> bool:
+        """A gear slot went empty (the last feather used) or the chat says so: stop the run,
+        log out where it stands (the launcher + Telegram tell Igor). Never buys anything."""
+        if not self._gear_slots:
+            return False
+        sc = self.client.get_screenshot()
+        used = {self.inv_slot(u).bounding_box[:2] for u in inventory.used_slots(sc)}
+        gone = self._gear_slots - used
+        said = False
+        if not gone:
+            said = self._says(self._chat_newest(sc), self.NO_SUPPLY_CHAT)
+            if not said:
+                return False
+        self.log.warning(f"Out of supplies ({'a gear slot is empty' if gone else 'chat'}): "
+                         f"stopping and logging out")
+        self.exit_reason = "out_of_supplies"
+        self.set_activity("idle")
+        try:
+            self.logout_after_stop()
+        except Exception:
+            self.log.warning("Couldn't log out", exc_info=True)
+        return True
+
+    def drop_logs(self):
+        """(name kept for the woodcutter's code) Shift-drop every used slot except the gear
+        slots, row by row like a player (sometimes a row right-to-left)."""
+        from core.osrs_client import ToolplaneTab
+        sc = self.client.get_screenshot()
+        if self.client.toolplane.get_active_tab(sc) != ToolplaneTab.INVENTORY.value:
+            self.client.click_toolplane(ToolplaneTab.INVENTORY)
+            time.sleep(random.uniform(0.3, 0.5))
+            sc = self.client.get_screenshot()
+        # only slots surely holding a fish, never a gear slot (the rod / feathers) - an
+        # unknown slot is left alone
+        to_drop = [slot for k, (name, _, slot) in self._classify(sc).items()
+                   if name.lower() in {n.lower() for n in (self._list("raw_fish") + self._list("cooked_items")
+                                                          + self._list("burnt_items"))}
+                   and k not in self._gear_slots]
+        if not to_drop:
+            self.log.warning("Nothing to drop")
+            return
+        rows: dict = {}
+        for r in to_drop:
+            rows.setdefault(r.start_y, []).append(r)
+        order = []
+        for i, y in enumerate(sorted(rows)):
+            row = sorted(rows[y], key=lambda r: r.start_x)
+            if i % 2 and random.random() < 0.5:
+                row.reverse()
+            order += row
+        self.log.info(f"Dropping {len(order)} fish (keeping {len(self._gear_slots)} gear slot(s))")
+        t0 = time.time()
+        total, dropped = len(order), 0
+        for attempt in range(2):
+            clicked = []
+            try:
+                keyboard.press('shift')
+                for rect in order:
+                    self.click_inv(rect)
+                    clicked.append((rect, time.time() - t0))
+                    time.sleep(random.uniform(0.1, 0.3))
+            finally:
+                keyboard.release('shift')
+            time.sleep(random.uniform(0.7, 1.0))   # the game drops on its next tick
+            still = set(self._classify().keys())
+            left = [(r, t) for r, t in clicked if r.bounding_box[:2] in still]
+            dropped += len(clicked) - len(left)
+            if not left:
+                break
+            # which clicks didn't take (slot column,row and when it was clicked) - to find
+            # out why some drops are missed (Dec 10: 8 of 26 left behind, not only burnt)
+            self.log.info("Drop clicks that didn't take: " + ", ".join(
+                f"slot {(r.start_x - inventory.ORIGIN[0]) // inventory.STEP[0]},"
+                f"{(r.start_y - inventory.ORIGIN[1]) // inventory.STEP[1]} at {t:.1f}s" for r, t in left))
+            self._debug_shot("drop-left")
+            order = [r for r, _ in left]   # a player clicks the ones that stayed again
+        self.count("dropped", dropped)
+        self.log.info(f"Dropped {dropped} of {total} in {time.time() - t0:.1f}s"
+                      + (f" ({total - dropped} still there)" if dropped < total else ""))
+        self._last_used = None
 
     # ------------------------------------------------------------------ fishing spots
     def _color_blobs(self, rgb, tol: int = 40, min_area: int = 25, dilate: int = 5, shaded: bool = False,
@@ -367,7 +601,7 @@ class BotExecutor(_WoodcutterBot):
         raise RuntimeError(f"fishing didn't start ({tried} spot(s) tried)")
 
     def _spot_words(self):
-        return [w.lower() for w in self.cfg.spot_hover.value]
+        return [w.lower() for w in self._list("spot_hover")]
 
     def _after_spot_click(self, box: MatchResult, t_click: float) -> None:
         self.count("spots")
@@ -432,7 +666,7 @@ class BotExecutor(_WoodcutterBot):
                 still += 1
                 # the Fishing plugin's "Fishing" box only shows after the first catch of a
                 # session: before that the chat line "You cast out your net..." tells
-                if still >= 2 and self._says(self._chat_newest(), ["cast out your net", "attempt to catch"]):
+                if still >= 2 and self._says(self._chat_newest(), self.FISH_START_CHAT):
                     self._chat_fishing_at, self._fish_tile = time.time(), t
                     return True
                 if still >= 4 and not self.client.is_fishing:
@@ -451,7 +685,7 @@ class BotExecutor(_WoodcutterBot):
             t = self.my_tile()
             if t is not None and getattr(self, "_fish_tile", None) in (None, t):
                 self._fish_tile = t
-                return self._says(self._chat_newest(), ["cast out your net", "attempt to catch"])
+                return self._says(self._chat_newest(), self.FISH_START_CHAT)
         return False
 
     def _fish_wait(self) -> None:
@@ -491,9 +725,13 @@ class BotExecutor(_WoodcutterBot):
             self._walk_until = None
 
     def _note_tree_spot(self) -> None:
-        """Where it stands fishing = the fishing spot it walks back to after the bank."""
+        """Where it stands fishing = the fishing spot it walks back to after the bank. Every
+        such tile is also remembered as a place the spots move to (_try_other_spots)."""
         t = self.my_tile()
         if t:
+            seen = self.__dict__.setdefault("_fished_tiles", [])
+            if all(math.hypot(t[0] - f[0], t[1] - f[1]) > 4 for f in seen):
+                seen.append((t[0], t[1]))
             if not getattr(self, "_tree_spot", None) or t[:2] != self._tree_spot[:2]:
                 self.log.debug(f"Fishing spot: {t[0]}, {t[1]}")
             self._tree_spot = t
@@ -517,6 +755,42 @@ class BotExecutor(_WoodcutterBot):
         self._walk_with(self._spot_boxes, (t[0], t[1], 0), tol=1.5, label=f"the {name} fishing spots")
         self._tree_spot = (t[0], t[1], 0)
         self.set_activity("working")
+        return True
+
+    def _try_other_spots(self) -> bool:
+        """No spot in view twice in a row: the spot moved along the river. Walk to the next
+        place the spots jump between (the place's list + tiles it fished from this run),
+        nearest first, stopping as soon as a spot comes into view - instead of spinning the
+        camera (Igor, Dec 10: the turning looked botlike)."""
+        if self.spot_waits < 2 or not self.place:
+            return False
+        spots = [tuple(s) for s in self.PLACES[self.place].get("spots", [])]
+        for f in getattr(self, "_fished_tiles", []):
+            if all(math.hypot(f[0] - s[0], f[1] - s[1]) > 4 for s in spots):
+                spots.append(tuple(f))
+        cur = self.my_tile()
+        if not cur:
+            return False
+        far = [s for s in spots if math.hypot(s[0] - cur[0], s[1] - cur[1]) > 4]
+        if not far:
+            return False
+        tried = self.__dict__.setdefault("_spots_tried", set())
+        left = [s for s in far if s not in tried]
+        if not left:
+            if len(tried) >= len(spots) and self.spot_waits < 6:
+                return False   # all tried once: a camera look / wait before the next round
+            tried.clear()
+            left = far
+        t = min(left, key=lambda s: math.hypot(s[0] - cur[0], s[1] - cur[1]))
+        tried.add(t)
+        d = math.hypot(t[0] - cur[0], t[1] - cur[1])
+        self.log.info(f"No spot in view: walking to the other spots at {t[0]},{t[1]} ({d:.0f} tiles)")
+        self.set_activity("walking")
+        try:
+            self._walk_with(self._spot_boxes, (t[0], t[1], 0), tol=2.0, label="the other fishing spots")
+        finally:
+            self.set_activity("working")
+        self._tree_spot = (t[0], t[1], 0)
         return True
 
     # the woodcutter's "tree spot" = here the fishing spot (where it stood fishing)
@@ -573,6 +847,11 @@ class BotExecutor(_WoodcutterBot):
         the bank tile itself is inside, where the walls hid the fire, Dec 2026)."""
         if self._fire_spot:
             return [tuple(self._fire_spot[:2])]
+        if self.place and self.PLACES[self.place]["drop"]:
+            # the fire is next to the spots (Barbarian Village: west of them): look from
+            # here, then from the spot tile
+            sp = self.PLACES[self.place].get("fire") or self.PLACES[self.place]["spot"]
+            return [None, (sp[0], sp[1])]
         cur = self.my_tile()
         name, bank = self._bank_target()
         pts = [None]  # look from here first
@@ -633,13 +912,13 @@ class BotExecutor(_WoodcutterBot):
         self.micro_idle()
 
     def cook_all(self) -> None:
-        raw_names = list(self.cfg.raw_fish.value)
+        raw_names = self._list("raw_fish")
         raw0 = self._count_items(raw_names)
         if not raw0:
             self.log.info("No raw fish to cook")
             return
-        cooked0 = self._count_items(self.cfg.cooked_items.value)
-        burnt0 = self._count_items(self.cfg.burnt_items.value)
+        cooked0 = self._count_items(self._list("cooked_items"))
+        burnt0 = self._count_items(self._list("burnt_items"))
         self.log.info(f"Cooking {raw0} raw fish")
         self.set_activity("cooking")
         fails = 0
@@ -724,8 +1003,8 @@ class BotExecutor(_WoodcutterBot):
             if last == raw:
                 fails += 1
             time.sleep(random.uniform(0.2, 0.6))
-        cooked = self._count_items(self.cfg.cooked_items.value) - cooked0
-        burnt = self._count_items(self.cfg.burnt_items.value) - burnt0
+        cooked = self._count_items(self._list("cooked_items")) - cooked0
+        burnt = self._count_items(self._list("burnt_items")) - burnt0
         if cooked > 0:
             self.count("cooked", cooked)
         if burnt > 0:
@@ -737,7 +1016,7 @@ class BotExecutor(_WoodcutterBot):
 
     # ------------------------------------------------------------------ banking
     def random_event_items(self, slots) -> bool:
-        return not self.cfg.drop_items.value
+        return not self._dropping()
 
     def bank_logs(self):
         """(name kept for the woodcutter's bank_trip) Open the bank, deposit everything
@@ -745,7 +1024,7 @@ class BotExecutor(_WoodcutterBot):
         self.log.info("Banking fish...")
         keep_slots = set()
         try:
-            for m in self.client.get_inv_items(list(self.cfg.keep_items.value), min_confidence=0.9):
+            for m in self.client.get_inv_items(self._list("keep_items"), min_confidence=0.9):
                 keep_slots.add(self.inv_slot(m).bounding_box[:2])
         except Exception:
             self.log.debug("Couldn't read the keep items' slots", exc_info=True)
@@ -870,11 +1149,11 @@ class BotExecutor(_WoodcutterBot):
             if not rest:
                 break
         # the net must still be there (a lock that wasn't there after all)
-        kept = len(self.client.get_inv_items(list(self.cfg.keep_items.value), min_confidence=0.9,
+        kept = len(self.client.get_inv_items(self._list("keep_items"), min_confidence=0.9,
                                              verify_tab=False))
         if not kept:
             self.log.error("The keep item was deposited too: the lock didn't hold - taking it out")
-            for name in self.cfg.keep_items.value:
+            for name in self._list("keep_items"):
                 try:
                     self.bank.withdraw(name, 1)
                     time.sleep(random.uniform(0.6, 1.0))

@@ -187,14 +187,17 @@ def bot_rl_settings(bot: str, cfg: dict, current: dict) -> dict:
                      "runelite.objectindicatorsplugin": "true"})
         # the fire: every Object Markers mark named "Fire" in the bot's fire colour (its own
         # colour, not the trees' magenta), and the Draynor fire by the bank marked on every
-        # account (Igor marked it once on the test account, Dec 2026)
+        # account (Igor marked it once on the test account, Dec 2026); the Barbarian Village one too
         fc = val("fire_color")
         col = "#FF%02X%02X%02X" % tuple(int(c) for c in (fc["rgb"] if fc else (128, 0, 255)))
         # bank booths: the same, in the booth colour (Igor marked the Draynor booth, Dec 2026)
         bc = val("booth_color")
         bcol = "#FF%02X%02X%02X" % tuple(int(c) for c in (bc["rgb"] if bc else (0, 255, 128)))
         known = {12338: [{"id": 43475, "name": "Fire", "regionX": 24, "regionY": 37},
-                         {"id": 10355, "name": "Bank booth", "regionX": 19, "regionY": 45}]}
+                         {"id": 10355, "name": "Bank booth", "regionX": 19, "regionY": 45}],
+                 # Barbarian Village fire west of the fly fishing spots (tile 3106,3432;
+                 # Igor marked it on the test account, Dec 10 2026)
+                 12341: [{"id": 43475, "name": "Fire", "regionX": 34, "regionY": 40}]}
         regions = {k: v for k, v in current.items() if k.startswith("objectindicators.region_")}
         for rid in known:
             regions.setdefault(f"objectindicators.region_{rid}", "[]")
@@ -473,6 +476,12 @@ class Launcher:
                     if st not in ("running", "paused", None) and info.get("reason") == "died":
                         # leave a dead character alone (no restart); Telegram sends an alert
                         self._set(n, status="dead", msg="the character died; bot stopped, left it there",
+                                  activity_now=None, ran_s=time.time() - r.get("began_at", r["start_at"]))
+                    elif st not in ("running", "paused", None) and info.get("reason") == "out_of_supplies":
+                        # the fisher ran out of feathers / bait: it logged out; no restart
+                        with _lock:
+                            self._final_counts(n, self.runs[str(n)])
+                        self._set(n, status="error", msg="out of feathers / bait - logged out, needs new supplies",
                                   activity_now=None, ran_s=time.time() - r.get("began_at", r["start_at"]))
                     elif st not in ("running", "paused", None) and info.get("reason") == "done":
                         # the bot finished its job by itself (Tutorial Island: on the mainland)
