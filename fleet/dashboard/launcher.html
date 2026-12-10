@@ -616,7 +616,11 @@ function crop(n) {  // RuneLite window rect on the slot's screen (fallback: whol
 function layout() {
   if (!shown.length) return;
   const grid = $('grid'); const W = grid.clientWidth, H = grid.clientHeight;
-  const cw = Math.max(...shown.map(n => crop(n).width)), ch = Math.max(...shown.map(n => crop(n).height));
+  // tile size from the slots that have a RuneLite window: a slot still starting (no window,
+  // whole screen) made every tile screen-sized and the game windows small (Dec 10)
+  const sized = shown.filter(n => !browsing.has(n) && geom[n]);
+  const base = sized.length ? sized : shown;
+  const cw = Math.max(...base.map(n => crop(n).width)), ch = Math.max(...base.map(n => crop(n).height));
   let best = { s: 0, cols: 1 };
   for (let cols = 1; cols <= shown.length; cols++) {
     const rows = Math.ceil(shown.length / cols);
@@ -629,8 +633,10 @@ function layout() {
     const t = tiles[n], c = crop(n);
     t.el.style.width = Math.floor(cw * s) + 'px'; t.el.style.height = Math.floor(ch * s) + 'px';
     // the whole screen, scaled by s, shifted so the RuneLite window is at the tile's corner
-    t.inner.style.width = SCREEN_W * s + 'px'; t.inner.style.height = SCREEN_H * s + 'px';
-    t.inner.style.left = -c.x * s + 'px'; t.inner.style.top = -c.y * s + 'px';
+    // a slot without a window: its whole screen squeezed into the tile
+    const k = (c.width > cw || c.height > ch) ? Math.min(cw / c.width, ch / c.height) * s : s;
+    t.inner.style.width = SCREEN_W * k + 'px'; t.inner.style.height = SCREEN_H * k + 'px';
+    t.inner.style.left = -c.x * k + 'px'; t.inner.style.top = -c.y * k + 'px';
   }
   requestAnimationFrame(rescale);
 }

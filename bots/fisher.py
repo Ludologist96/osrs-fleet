@@ -206,6 +206,7 @@ class BotExecutor(_WoodcutterBot):
                         self.click_spot()
                         self.spot_waits = 0
                         self.__dict__.pop("_spots_tried", None)
+                        self._round_done_at = 0
                         self.fished_once = True
                     except ScriptTerminationException:
                         raise
@@ -227,7 +228,9 @@ class BotExecutor(_WoodcutterBot):
                             continue
                         if self._try_other_spots():   # the spot moved out of view
                             continue
-                        if self.cfg.camera_search.value and self.spot_waits >= 3:
+                        # a look around now and then, not on every wait (spinning the camera
+                        # every 2 s looked botlike)
+                        if self.cfg.camera_search.value and self.spot_waits >= 3 and random.random() < 0.3:
                             self.camera.search(self.cfg.camera_search_time.value, self.spot_waits - 1)
                         wait = self.cfg.spot_wait.choose()
                         self.log.info(f"No fishing spot ({e}); waiting {wait:.1f}s "
@@ -897,8 +900,17 @@ class BotExecutor(_WoodcutterBot):
         tried = self.__dict__.setdefault("_spots_tried", set())
         left = [s for s in far if s not in tried]
         if not left:
-            if len(tried) >= len(spots) and self.spot_waits < 6:
-                return False   # all tried once: a camera look / wait before the next round
+            # every area tried once and no spot anywhere: wait where it stands like a player
+            # (20-45 s) before the next round - Dec 10 it ran between the two areas every
+            # few seconds when the spots couldn't be seen
+            now = time.time()
+            if not getattr(self, "_round_done_at", 0):
+                self._round_done_at = now
+                self._round_wait = random.uniform(20, 45)
+                self.log.info(f"No spot in any area: waiting ~{self._round_wait:.0f}s before looking again")
+            if now - self._round_done_at < self._round_wait:
+                return False
+            self._round_done_at = 0
             tried.clear()
             left = far
         t = min(left, key=lambda s: math.hypot(s[0] - cur[0], s[1] - cur[1]))
