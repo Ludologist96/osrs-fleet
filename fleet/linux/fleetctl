@@ -263,7 +263,7 @@ jagex_register() {   # slot : the browser hands the finished login back to the l
 
 cmd_jagex_login() {   # slot [minutes] : open the launcher, wait for "Play", save the login
     need_root jagex-login "$@"
-    local n=${1:?slot number} mins=${2:-20} cred env keys old t0 name
+    local n=${1:?slot number} mins=${2:-20} cred env keys old t0 name gone_at=""
     if [ ! -e "/etc/osrs/proxy/slot$n.on" ]; then
         echo "Slot $n has no proxy - not logging in there (it would use the home IP)." >&2; exit 1
     fi
@@ -275,7 +275,11 @@ cmd_jagex_login() {   # slot [minutes] : open the launcher, wait for "Play", sav
     echo "Stopping slot $n's RuneLite while the launcher is open."
     systemctl stop "osrs-client@$n.service"
     jagex_close "$n"
-    systemd-run --unit="osrs-jagex-$n" --uid="bot$n" --gid="bot$n" \
+    # KillMode=process: when the launcher closes itself on Play, the game it just started
+    # (whose environment holds the login) must survive long enough to be read - with the
+    # default the whole unit died with the launcher: "closed before Play - no login saved"
+    # (Dec 10 2026, slot 1, twice)
+    systemd-run --unit="osrs-jagex-$n" --uid="bot$n" --gid="bot$n" -p KillMode=process \
         --setenv=DISPLAY=":$n" --setenv=APPIMAGE_EXTRACT_AND_RUN=1 --setenv=MALLOC_ARENA_MAX=2 \
         "$JAGEX_DIR/AppRun" --no-sandbox --disable-gpu --password-store=basic >/dev/null
     echo "Jagex Launcher open on slot $n's screen. Log in, choose the character, press Play."
@@ -288,14 +292,22 @@ cmd_jagex_login() {   # slot [minutes] : open the launcher, wait for "Play", sav
             keys=$(grep -oE '^[A-Z_]+' "$cred" | tr '\n' ' ')
             name=$(sed -n 's/^JX_DISPLAY_NAME=//p' "$cred")
             jagex_close "$n"
+            # the game the launcher started (left running by KillMode=process): close it,
+            # the slot starts its own RuneLite with the saved login
+            pkill -u "bot$n" -f -i runelite 2>/dev/null || true; sleep 2
+            pkill -KILL -u "bot$n" -f -i runelite 2>/dev/null || true
             echo "LOGIN SAVED for ${name:-?} (keys: $keys). Starting slot $n's RuneLite."
             systemctl start "osrs-client@$n.service"
             return 0
         fi
         if ! systemctl is-active -q "osrs-jagex-$n.service"; then
-            echo "The launcher was closed before Play - no login saved."; break
+            # the launcher closes itself on Play: give the game a few seconds to show up
+            if [ -z "${gone_at:-}" ]; then gone_at=$(date +%s); fi
+            if [ $(( $(date +%s) - gone_at )) -ge 15 ]; then
+                echo "The launcher was closed before Play - no login saved."; break
+            fi
         fi
-        sleep 1
+        sleep 0.5
     done
     jagex_close "$n"
     echo "NO LOGIN SAVED. Starting slot $n's RuneLite again (old login, if any)."

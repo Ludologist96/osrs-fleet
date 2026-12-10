@@ -87,6 +87,15 @@ class BotConfig(HabitsConfig):
     fire_lane_tiles: IntParam = IntParam(12)           # a line of fires this long: back to the fire spot, one row over
     xp_drop_match: FloatParam = FloatParam(0.75)       # firemaking XP drop icon match (= the fire is lit)
     bank_tile: RGBParam = RGBParam(0, 255, 0)  # colour the launcher highlights the bankers in (bank mode)
+    # Object Markers colour of bank booths (the launcher recolours every marked booth to it,
+    # so a booth is never taken for a tree): left-click "Bank" in one click, as players do
+    booth_color: RGBParam = RGBParam(0, 255, 128)
+    # The game's Deposit Lock (bank wrench -> Deposit Lock Settings, set once per account):
+    # with the axe/tinderbox slots locked, "Deposit inventory" banks everything else
+    deposit_lock: BooleanParam = BooleanParam(True)
+    # Igor (Dec 10 2026): the new world click - follow the target, click, judge the click by
+    # its result (chopping / bank open), click again on a miss; rolled out bot by bot
+    moving_aim: BooleanParam = BooleanParam(True)
     bank_max_tiles: IntParam = IntParam(80)    # use the nearest known F2P bank when it's this close to the trees
     bank_to_trees: RouteParam = RouteParam([
         # WaypointParam(3094, 3244, 0, 790933, 8),
@@ -333,7 +342,7 @@ class BotExecutor(HumanMixin, Bot):
     KNOWN_BANKS = {
         "Draynor": (3092, 3243), "Varrock West": (3185, 3438), "Varrock East": (3253, 3421),
         "Falador East": (3013, 3356), "Falador West": (2946, 3369), "Edgeville": (3094, 3491),
-        "Al Kharid": (3269, 3167),
+        "Al Kharid": (3269, 3167), "Grand Exchange": (3166, 3487),
     }
 
     def _bank_target(self):
@@ -366,12 +375,22 @@ class BotExecutor(HumanMixin, Bot):
             try:
                 self.set_activity("walking to bank")
                 self.log.info(f"To the {name} bank ({bank[0]}, {bank[1]})")
-                self.walk_to_tile(bank, tol=3.0, label=f"the {name} bank", near=3)
+                if not self._booth_boxes_near():
+                    # the walk stops as soon as a marked booth is in view (clicked on the run)
+                    self._walk_until = self.run_click_until(self._booth_boxes)
+                    try:
+                        self.walk_to_tile(bank, tol=3.0, label=f"the {name} bank", near=3)
+                    finally:
+                        self._walk_until = None
                 self.set_activity("banking")
                 if not self.bank_logs():
                     raise RuntimeError("couldn't bank the logs")
                 self.set_activity("walking to trees")
-                self._go_trees(max_tiles=2, near=4)
+                self._walk_until = self.run_click_until(self._all_tree_boxes)
+                try:
+                    self._go_trees(max_tiles=2, near=4)
+                finally:
+                    self._walk_until = None
                 return True
             except ScriptTerminationException:
                 raise
@@ -447,7 +466,93 @@ class BotExecutor(HumanMixin, Bot):
         self.client.move_to((max(10, menu.start_x - random.randint(40, 80)), menu.start_y + random.randint(0, 40)))
         return False
 
+    # ------------------------------------------------------------------ booths (Dec 10)
+    def _booth_boxes(self):
+        """Marked bank booths (the booth colour) in the game view, nearest first."""
+        import cv2
+        import numpy as np
+        sc = self._tree_view(self.client.get_screenshot())
+        a = np.asarray(sc).astype(int)
+        r, g, b = self.cfg.booth_color.value
+        m = ((abs(a[:, :, 0] - r) <= 40) & (abs(a[:, :, 1] - g) <= 40) & (abs(a[:, :, 2] - b) <= 40)).astype(np.uint8)
+        n, lab, st, cen = cv2.connectedComponentsWithStats(cv2.dilate(m, np.ones((3, 3), np.uint8)))
+        px, py = self.PLAYER_PT
+        boxes = []
+        for k in range(1, n):
+            x, y, w, h, area = st[k]
+            if area < 20 or w < 8 or h < 8:
+                continue
+            boxes.append((math.hypot(x + w / 2 - px, y + h / 2 - py), MatchResult(x, y, x + w, y + h)))
+        return [bx for _, bx in sorted(boxes, key=lambda t: t[0])]
+
+    def _booth_boxes_near(self, max_px: float = 200.0):
+        px, py = self.PLAYER_PT
+        return [b for b in self._booth_boxes()
+                if math.hypot(b.get_center()[0] - px, b.get_center()[1] - py) <= max_px]
+
+    def _booth_click_once(self) -> bool:
+        boxes = self._booth_boxes()
+        if not boxes:
+            return False
+        box = boxes[min(len(boxes) - 1, random.choice((0, 0, 0, 1)))]
+        refind = lambda p: self.box_near(self._booth_boxes(), p, 60)
+        return self.world_click(box.get_point_within(), refind, ["bank"], double=False)
+
     def _open_bank(self) -> bool:
+        """A marked booth in view: left-click it ("Bank"), judged by the bank opening
+        (click_and_confirm). Else / no luck: the bankers (right-click -> Bank)."""
+        if self.bank.is_open:
+            return True
+        if self.cfg.moving_aim.value and self._booth_boxes():
+            if self.click_and_confirm(self._booth_click_once, lambda: self.bank.is_open, "Bank booth",
+                                      tries=3, settle=2.0):
+                self.log.info("Bank open (booth)")
+                return True
+            self.log.info("The booth didn't open the bank: trying the bankers")
+        return self._open_bank_banker()
+
+    def _slot_locked(self, xy, sc=None) -> bool:
+        """A locked inventory slot has a red frame while the bank is open (Deposit Lock)."""
+        import numpy as np
+        sc = sc or self.client.get_screenshot()
+        x, y = xy
+        a = np.asarray(sc.convert("RGB").crop((x - 3, y - 3, x + 39, y + 35))).astype(int)
+        red = (a[:, :, 0] > 140) & (a[:, :, 1] < 70) & (a[:, :, 2] < 70)
+        border = red.copy()
+        border[6:-6, 6:-6] = False   # only the frame, not the item's own pixels
+        return int(border.sum()) >= 30
+
+    def _deposit_inventory_locked(self) -> bool:
+        """Locked slots (red frames) in the inventory -> one click on "Deposit inventory"
+        banks everything else; checked afterwards that only the locked slots are left.
+        False = nothing locked / button not found (the caller deposits per kind)."""
+        from core.bank import BANK_DEPO_INV
+        sc = self.client.get_screenshot()
+        used = {self.inv_slot(u).bounding_box[:2] for u in inventory.used_slots(sc)}
+        locked = {xy for xy in used if self._slot_locked(xy, sc)}
+        if not locked:
+            if not getattr(self, "_lock_note", False):
+                self._lock_note = True
+                self.log.info("No locked inventory slots (bank settings -> Deposit Lock): depositing per kind")
+            return False
+        btn = self.client.find_in_window(BANK_DEPO_INV, min_scale=1, max_scale=1)
+        if btn.confidence < 0.9:
+            self.log.info(f"Deposit inventory button not found ({btn.confidence:.2f})")
+            return False
+        self.client.click(btn)
+        end = time.time() + 4.5
+        rest = used - locked
+        while time.time() < end and not self.terminate:
+            time.sleep(random.uniform(0.15, 0.25))
+            now = {self.inv_slot(u).bounding_box[:2] for u in inventory.used_slots(self.client.get_screenshot())}
+            rest = now - locked
+            if not rest:
+                break
+        self.log.info(f"Deposit inventory: {len(used - locked)} slot(s) banked, {len(locked)} locked slot(s) kept"
+                      + (f", {len(rest)} still there" if rest else ""))
+        return not rest
+
+    def _open_bank_banker(self) -> bool:
         # Dec 2026: the right-click went in while the character still walked ("almost at
         # the bank: going on"): the banker had slid away -> a "Walk here" menu. Now the aim
         # is checked again when the mouse is on the banker (aim_click) - no waiting.
@@ -595,7 +700,11 @@ class BotExecutor(HumanMixin, Bot):
         if not self._open_bank():
             self.log.warning("Couldn't open the bank")
             return False
-        self._deposit_logs()
+        if self.cfg.deposit_lock.value and self._deposit_inventory_locked():
+            keep_slots = set()   # everything else is banked already
+            self._qty_all_done = True
+        else:
+            self._deposit_logs()
         # anything else that isn't a keep item (random-event gifts: gems, coins, a kebab...)
         # gets banked too - a log click only deposits the logs (Igor, Dec 2026)
         if keep_slots or not self.cfg.keep_items.value:
@@ -859,10 +968,76 @@ class BotExecutor(HumanMixin, Bot):
                 words.append(want.replace(good, bad))
         return words
 
+    def _tree_boxes(self, color, sc=None):
+        """Every marked tree of this colour in the game view, nearest to the character first."""
+        import cv2
+        import numpy as np
+        sc = self._tree_view(sc or self.client.get_screenshot())
+        a = np.asarray(sc).astype(int)
+        r, g, b = color.value
+        m = ((abs(a[:, :, 0] - r) <= 40) & (abs(a[:, :, 1] - g) <= 40) & (abs(a[:, :, 2] - b) <= 40)).astype(np.uint8)
+        n, lab, st, cen = cv2.connectedComponentsWithStats(cv2.dilate(m, np.ones((3, 3), np.uint8)))
+        px, py = self.PLAYER_PT
+        boxes = []
+        for k in range(1, n):
+            x, y, w, h, area = st[k]
+            if area < 30 or w < 14 or h < 14:
+                continue
+            boxes.append((math.hypot(x + w / 2 - px, y + h / 2 - py), MatchResult(x, y, x + w, y + h)))
+        return [bx for _, bx in sorted(boxes, key=lambda t: t[0])]
+
+    def _all_tree_boxes(self):
+        sc = self.client.get_screenshot()
+        out = []
+        for c in self.cfg.tree_tiles.value:
+            out += self._tree_boxes(c, sc)
+        return out
+
+    def _click_tree_world(self, color: RGBParam) -> bool:
+        """Igor's click (Dec 10 2026): the nearest marked tree, followed while it slides on
+        screen (world_click), judged by the RESULT - chopping started - not the mouse-over;
+        nothing after the character stopped = a misclick -> click again (click_and_confirm).
+        A tree that never starts (wrong kind, blocked) is skipped for the next one."""
+        skip: list = []
+        for _ in range(self.cfg.trees_per_color.value):
+            boxes = [b for b in self._tree_boxes(color)
+                     if not any(b.contains(*s.get_center()) or s.contains(*b.get_center()) for s in skip)]
+            if not boxes:
+                return False
+            target = boxes[0] if len(boxes) == 1 or random.random() < 0.75 else boxes[1]
+            state = {"box": target}
+
+            def refind(p):
+                b = self.box_near(self._tree_boxes(color), p, 70)
+                if b is not None:
+                    state["box"] = b
+                return b
+
+            def do_click():
+                b = refind(state["box"].get_center())
+                if b is None:
+                    return False
+                self._wiggle(b.get_center())
+                return self.world_click(b.get_point_within(), refind, [w.lower() for w in self._tree_words()])
+
+            if self.click_and_confirm(do_click, lambda: self.client.is_woodcutting, "Tree", tries=2,
+                                      settle=2.0, max_wait=self.cfg.chop_start_timeout.value):
+                self.micro_idle()
+                wait = random.uniform(1.0, 2.0)
+                time.sleep(wait)
+                self.maybe_alt_tab(lambda: self.client.is_woodcutting, "chopping")
+                return True
+            self.log.info("That tree didn't start: trying another one")
+            x1, y1, x2, y2 = state["box"].bounding_box
+            skip.append(MatchResult(x1 - 4, y1 - 4, x2 + 4, y2 + 4))
+        return False
+
     def _click_tree_of_color(self, color: RGBParam) -> bool:
         """Click a marked tree of this colour whose mouse-over text matches tree_hover.
         Tries the biggest marked tree first; if it is the wrong kind (e.g. an oak
         at low level), hides it and tries the next one."""
+        if self.cfg.moving_aim.value:
+            return self._click_tree_world(color)
         skip: list[MatchResult] = []
         self.settle_if_walked()  # never aim while the character (= the view) still moves
         for _ in range(self.cfg.trees_per_color.value):

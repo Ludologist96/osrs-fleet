@@ -238,6 +238,25 @@ def bot_rl_settings(bot: str, cfg: dict, current: dict) -> dict:
             bt = val("bank_tile")
             if bt:
                 want["npcindicators.npcColor"] = _argb(bt["rgb"])
+            # marked bank booths (any mark named "...booth": "Bank booth", "Grand Exchange
+            # booth") in the booth colour - Igor marks them in the same magenta as the trees
+            # (GE, Dec 10 2026) and the bot must never take a booth for a tree
+            bc = val("booth_color")
+            bcol = "#FF%02X%02X%02X" % tuple(int(c) for c in (bc["rgb"] if bc else (0, 255, 128)))
+            want["runelite.objectindicatorsplugin"] = "true"
+            for k, v in current.items():
+                if not k.startswith("objectindicators.region_"):
+                    continue
+                try:
+                    marks = json.loads(v or "[]")
+                except ValueError:
+                    continue
+                for m in marks:
+                    if "booth" in str(m.get("name", "")).lower():
+                        m["color"] = bcol
+                new = json.dumps(marks, separators=(",", ":"))
+                if new != v:
+                    want[k] = new
             return want
         return loc
     if bot != "slayer":
