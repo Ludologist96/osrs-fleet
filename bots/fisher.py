@@ -269,6 +269,7 @@ class BotExecutor(_WoodcutterBot):
     # masked match (only the item's own pixels) per inventory slot: mean squared difference
     # per pixel; the right item scores ~35, any other item 600+ (Dec 10, Barbarian Village)
     SLOT_MATCH_MAX = 350.0
+    SLOT_PAD = 14   # px searched around each slot (the grid was 12 px off on the fleet)
 
     def _classify(self, sc=None) -> dict:
         """{slot key (x, y): (name, score, slot box)} for every used slot whose picture is
@@ -286,21 +287,46 @@ class BotExecutor(_WoodcutterBot):
         tpl = self._masked_icons(names)
         a = np.asarray(sc.convert("RGB"))
         out = {}
+        offsets = []
         for u in inventory.used_slots(sc):
             slot = self.inv_slot(u)
             x0, y0, x1, y1 = slot.bounding_box
-            crop = a[max(0, y0 - 4):y1 + 4, max(0, x0 - 4):x1 + 4]
-            best = (None, 1e9)
+            crop = a[max(0, y0 - self.SLOT_PAD):y1 + self.SLOT_PAD, max(0, x0 - self.SLOT_PAD):x1 + self.SLOT_PAD]
+            best = (None, 1e9, (0, 0))
             for name, t, m, npx in tpl:
                 if crop.shape[0] < t.shape[0] or crop.shape[1] < t.shape[1]:
                     continue
                 r = cv2.matchTemplate(crop, t, cv2.TM_SQDIFF, mask=m)
-                score = float(r.min()) / npx
+                mn, _, loc, _ = cv2.minMaxLoc(r)
+                score = float(mn) / npx
                 if score < best[1]:
-                    best = (name, score)
+                    best = (name, score, (loc[0] - (x0 - max(0, x0 - self.SLOT_PAD)),
+                                          loc[1] - (y0 - max(0, y0 - self.SLOT_PAD))))
             if best[0] and best[1] <= self.SLOT_MATCH_MAX:
                 out[(x0, y0)] = (best[0], best[1], slot)
+                offsets.append(best[2])
+        self._last_offsets = offsets
         return out
+
+    def _calibrate_grid(self) -> None:
+        """Measure where the items really sit relative to the slot grid (median offset of
+        the item pictures found) and move the grid there for this run (Dec 10: 12 px off
+        on the fleet - drop clicks hit neighbouring items, the rod got dropped)."""
+        self._classify()
+        offs = getattr(self, "_last_offsets", [])
+        if not offs:
+            self.log.info("Inventory grid: no item picture found to measure it")
+            return
+        xs = sorted(o[0] for o in offs)
+        ys = sorted(o[1] for o in offs)
+        dx, dy = xs[len(xs) // 2], ys[len(ys) // 2]
+        if abs(dx) <= 1 and abs(dy) <= 1:
+            self.log.info("Inventory grid: items sit on the grid")
+            return
+        o = inventory.shift_origin(inventory.ORIGIN[0] - inventory.BASE_ORIGIN[0] + dx,
+                                   inventory.ORIGIN[1] - inventory.BASE_ORIGIN[1] + dy)
+        self.log.info(f"Inventory grid: items sit {dx:+d},{dy:+d} px off the grid "
+                      f"({len(offs)} items) - grid moved to {o}")
 
     def _masked_icons(self, names):
         """[(name, rgb template, 3-channel mask, pixels)] for _classify (cached)."""
@@ -424,6 +450,7 @@ class BotExecutor(_WoodcutterBot):
         """The slots the gear sits in = the used slots at the start that aren't surely a fish
         (_classify). These slots are never dropped; one of them going empty = out of
         supplies (the last feather used)."""
+        self._calibrate_grid()
         sc = self.client.get_screenshot()
         used = {self.inv_slot(u).bounding_box[:2] for u in inventory.used_slots(sc)}
         seen = self._classify(sc)
@@ -443,37 +470,69 @@ class BotExecutor(_WoodcutterBot):
         keep and read the text ("Use Fly fishing rod", "Use Feather"). A slot whose text
         names none of the gear is not gear (it gets dropped with the fish); a slot whose
         text can't be read twice stays kept (never drop what might be the rod)."""
-        words = []
         gear = self.PLACES[self.place]["gear"] if self.place else self._list("keep_items")
-        for item in gear:
-            w = item.lower().split()[-1]          # "rod", "feather", "net"
-            words.append(w[:-1] if w.endswith("s") else w)
+        words = [item.lower() for item in gear]   # full names: "fly fishing rod", "feather"
         if not words or not self._gear_slots:
             return
         found = {}
         for key in sorted(self._gear_slots, key=lambda k: (k[1], k[0])):
             slot = self.inv_slot(MatchResult(key[0], key[1], key[0] + inventory.SLOT[0],
                                              key[1] + inventory.SLOT[1]))
-            said = None
-            for _ in range(2):
-                self.move_inv(slot)
-                time.sleep(random.uniform(0.18, 0.32))
-                texts = [t.lower() for t in self.client.get_hover_texts() if t]
-                if any(t.strip() for t in texts):
-                    said = next((w for w in words if self._hover_has(w)), "")
-                    break
-            if said is None:
-                self.log.info(f"Gear check: slot {self._slot_name(key)} mouse-over unreadable - keeping it")
+            self.move_inv(slot)
+            text = self._steady_hover()
+            said = self._names_word(text, words) if text else None
+            if text is None or (not said and not self._names_item(text)):
+                # nothing (or junk like "ll") read: keep it - never drop what might be the rod
+                self.log.info(f"Gear check: slot {self._slot_name(key)} mouse-over unclear ({text!r}) - keeping it")
             elif said:
                 found[key] = said
             else:
-                self.log.info(f"Gear check: slot {self._slot_name(key)} is not gear ({texts}) - it will be dropped")
+                self.log.info(f"Gear check: slot {self._slot_name(key)} is {text!r}, not gear - it will be dropped")
                 self._gear_slots.discard(key)
         self.log.info("Gear check (mouse-over): " + (", ".join(
             f"{w} in slot {self._slot_name(k)}" for k, w in found.items()) or "nothing confirmed"))
         missing = [w for w in words if w not in found.values()]
         if missing and self.place:
             self.log.warning(f"Gear check: no {', '.join(missing)} confirmed by the mouse-over")
+
+    def _steady_hover(self):
+        """The mouse-over text once it stops changing (it lags the mouse by a frame or two:
+        the first read on a new slot still named the previous item). None = unreadable."""
+        last = None
+        for _ in range(4):
+            time.sleep(random.uniform(0.22, 0.32))
+            texts = [t.lower().strip() for t in self.client.get_hover_texts() if t and t.strip()]
+            cur = max(texts, key=len) if texts else ""
+            if cur and cur == last:
+                return cur
+            last = cur
+        return last or None
+
+    @staticmethod
+    def _names_word(text: str, words) -> str:
+        """The gear item the text names ("fly fishing rod", "feather"): the text after the
+        verb compared with each full item name, OCR-tolerant ("use faather", "wield fly
+        fishimg rad", "use small fishing nat") but strict enough that "eat trout" is not a
+        feather (it was at 0.55 similarity per word)."""
+        from difflib import SequenceMatcher
+        t = text.lower().split("/")[0].replace(">", " ").strip()
+        parts = t.split(None, 1)
+        rest = parts[1] if len(parts) > 1 else t
+        best, best_r = "", 0.0
+        for w in words:
+            r = max(SequenceMatcher(None, rest, w).ratio(), SequenceMatcher(None, t, w).ratio())
+            if w in t:
+                r = 1.0
+            if r > best_r:
+                best, best_r = w, r
+        return best if best_r >= 0.72 else ""
+
+    def _names_item(self, text: str) -> bool:
+        """The text clearly names something else: a verb and an item word (e.g. "eat
+        trout", "use burnt fish") - only then is a slot taken as "not gear"."""
+        toks = [t for t in text.replace("/", " ").split() if len(t) >= 3]
+        return len(toks) >= 2 and toks[0] in ("eat", "use", "drop", "wield", "wear", "drink", "read",
+                                               "open", "rub", "bury", "check")
 
     @staticmethod
     def _slot_name(key) -> str:

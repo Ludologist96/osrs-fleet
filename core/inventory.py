@@ -13,6 +13,7 @@ from PIL import Image
 from core.region_match import MatchResult
 
 ORIGIN = (563, 213)
+BASE_ORIGIN = ORIGIN
 STEP = (42, 36)
 SLOT = (36, 32)
 ITEM_STDDEV = 14  # brightness spread above this = something in the slot
@@ -67,3 +68,16 @@ def changed_slots(before, sc: Image.Image, min_px: int = 6, diff: int = 40) -> l
             if n >= min_px:
                 out.append(row * 4 + col)
     return out
+
+
+def shift_origin(dx: int, dy: int) -> tuple[int, int]:
+    """Move the slot grid by (dx, dy) from the base ORIGIN, for this bot process.
+    Dec 10 2026: on the fleet the items sat 12 px right / ~6 px down of the grid (the bot's
+    window grab includes the window frame), so inventory clicks near a slot's left edge
+    could land on the neighbouring item. A bot that can measure the real offset (item
+    pictures matched in their slots) calls this once; everything that reads ORIGIN
+    (used_slots, HumanMixin.inv_slot / click_inv, snapshot) follows."""
+    global ORIGIN
+    ORIGIN = (BASE_ORIGIN[0] + int(dx), BASE_ORIGIN[1] + int(dy))
+    return ORIGIN
+
