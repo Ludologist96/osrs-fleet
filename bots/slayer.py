@@ -682,7 +682,8 @@ class BotExecutor(HumanMixin, Bot):
     def _world_attack_click(self, box: MatchResult) -> bool:
         """One world click on a monster (followed while it walks; mouse-over only a glance)."""
         inner = box.scale_px(-max(2, min(box.width, box.height) // 5))
-        if self.world_click(inner.get_point_within(), self._refind_target, ["attack"]):
+        words = ["attack", "atta"] + [t.lower() for t in self.cfg.targets.value]
+        if self.world_click(inner.get_point_within(), self._refind_target, words):
             self._t_click = time.time()
             return True
         return False
@@ -1129,7 +1130,8 @@ class BotExecutor(HumanMixin, Bot):
             while time.time() < deadline and not self.terminate:
                 time.sleep(random.uniform(0.2, 0.35))
                 if (self._free_slots() < before_slots or self._count_items(names) > before_items
-                        or self._stack_grew(snap, names)):
+                        or self._stack_grew(snap, names)
+                        or (self.cfg.moving_aim.value and self._inv_changed(snap))):
                     self.looted += 1
                     self.count("loot")
                     self.log.info(f"Picked up loot ({self.looted} so far)")
@@ -1206,12 +1208,15 @@ class BotExecutor(HumanMixin, Bot):
         st = {"p": pts[0], "res": ""}
 
         def refind(p):
-            # the pile is where the lowest purple near p is (piles only slide with the view)
-            found = self._pile_points(self._loot_mask(), around=(int(p[0]), int(p[1])), radius=45)
-            if not found:
+            # a pile lies still (the character stands after a kill / on the pile): no
+            # re-measuring - Dec 11 the re-measured pile point jumped between "tile middle" and
+            # "under the name label" (16 px), world_click read that as motion and clicked beside
+            # the pile on 6 of 6 tries. Gone = no purple left near it.
+            x, y = st["p"]
+            m = self._loot_mask()
+            h, w = m.shape
+            if not m[max(0, y - 30):min(h, y + 30), max(0, x - 30):min(w, x + 30)].any():
                 return None
-            x, y = found[0]
-            st["p"] = (x, y)
             return MatchResult(x - 4, y - 3, x + 4, y + 3)
 
         def do_click():
@@ -1221,10 +1226,15 @@ class BotExecutor(HumanMixin, Bot):
                     return False
             except Exception:
                 return False
-            return self.world_click(st["p"], refind, ["take"])
+            # mouse-over glance words, OCR-tolerant ("taka bones")
+            words = ["take", "taka", "tak "] + [n.lower() for n in names]
+            return self.world_click(st["p"], refind, words)
 
         def started():
-            if self._count_items(names) > n0 or self._stack_grew(snap, names):
+            # any slot changed = picked up (looting is the only thing changing the inventory
+            # now). A feather stack's number hides its icon, so "the Feather slot grew" was
+            # never seen: the test account's feather pick-ups counted as misses (Dec 11)
+            if self._inv_changed(snap) or self._count_items(names) > n0:
                 st["res"] = "ok"
                 return True
             try:
@@ -1318,6 +1328,16 @@ class BotExecutor(HumanMixin, Bot):
             if 0 <= col < 4 and 0 <= row < 7 and row * 4 + col in changed:
                 return True
         return False
+
+    def _inv_changed(self, snap) -> bool:
+        """Some inventory slot changed since `snap` (a new item, or a stack number changed)."""
+        if snap is None:
+            return False
+        from core import inventory
+        try:
+            return bool(inventory.changed_slots(snap, self.client.get_screenshot()))
+        except Exception:
+            return False
 
     def _count_items(self, names: list[str]) -> int:
         try:
