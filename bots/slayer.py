@@ -946,6 +946,8 @@ class BotExecutor(HumanMixin, Bot):
                 self.log.info(f"Not dropping: mouse-over says {texts}")
                 continue
             quick = texts == ["?"]
+            if not quick:
+                self.log.info(f"Dropping it: mouse-over says {texts} ({why.get(id(r), '')})")
             try:
                 keyboard.press("shift")
                 time.sleep(random.uniform(0.05, 0.12))
@@ -994,7 +996,7 @@ class BotExecutor(HumanMixin, Bot):
         return hue_mask(self.client.get_filtered_screenshot(), self.cfg.loot_color.value)
 
     def _pile_points(self, mask: np.ndarray, around: tuple[int, int] | None = None,
-                     radius: int = 80) -> list[tuple[int, int]]:
+                     radius: int = 80, full: np.ndarray | None = None) -> list[tuple[int, int]]:
         """Where to point the mouse to find the items of one pile.
         Ground Items draws the tile outline (a diamond) with the item names stacked just
         above it, so the lowest purple pixels are the tile's bottom corner and the items
@@ -1061,10 +1063,19 @@ class BotExecutor(HumanMixin, Bot):
                 pts.append((cx + dx + random.randint(-1, 1), cy + dy))
             kind = f"square tile h={h}"
         else:
-            # only an item name is purple: the item lies about level with the bottom of its name
+            # only an item name is purple. Mostly (Dec 11: 60 of 63) the kill dropped onto a
+            # tile that already had loot: its outline was there before, so only the new name
+            # is "new". Look for that outline below the name in the whole picture and aim at
+            # the tile's middle - clicks under the name alone hit the ground (3 of 63 worked).
+            if full is not None:
+                below = self._pile_points(full, around=(vx, ymax + 22), radius=32)
+                if below and getattr(self, "_pile_kind", "") != "name label":
+                    self.log.debug(f"Pile: name label at ({vx},{ymax}), its tile outline below it")
+                    return below
             for k, dx in ((2, 0), (5, 0), (-2, 0), (8, 0), (3, -7), (3, 7), (11, 0)):
                 pts.append((vx + dx + random.randint(-2, 2), ymax + k))
             kind = "name label"
+        self._pile_kind = kind if kind == "name label" else kind.split(",")[0]
         self.log.debug(f"Pile ({kind}): lowest purple ({vx},{ymax}), widths going up {widths}")
         return pts
 
@@ -1082,7 +1093,7 @@ class BotExecutor(HumanMixin, Bot):
             now = self._loot_mask()
             if i == 0 and before is not None:
                 grown = cv2.dilate(before.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
-                pts = self._pile_points(self._near_player(now) & ~grown)
+                pts = self._pile_points(self._near_player(now) & ~grown, full=now)
                 if not pts:
                     self.log.info("No new drop seen (nothing dropped, or it fell out of view)")
             else:
