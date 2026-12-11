@@ -297,6 +297,8 @@ def bot_rl_settings(bot: str, cfg: dict, current: dict) -> dict:
         want.update({
             "runelite.grounditemsplugin": "true",
             "grounditems.deprioritizeHiddenItems": "true",
+            # loot beams: seen from above a soft glow right on the items - the bot aims there
+            "grounditems.showLootbeamForHighlighted": "true" if val("loot_beams", True) else "false",
             "grounditems.highlightedItems": ", ".join(loot),
             "grounditems.hiddenItems": ", ".join(h for h in hidden if h.lower() not in lower),
             "grounditems.highlightTiles": "true",

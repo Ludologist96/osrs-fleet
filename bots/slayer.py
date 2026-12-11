@@ -161,6 +161,11 @@ class BotConfig(HabitsConfig):
     # edge of the view are only tried when nothing nearer is there - far ones are small and
     # slide fast on screen (Dec 11, chickens: 7 of 9 far attack clicks missed, near ones 0).
     attack_max_px: IntParam = IntParam(190)
+    # RuneLite loot beams on highlighted ground items (Igor's choice, Dec 11): seen from
+    # above, each pile gets a soft purple glow right on its items - the bot aims there
+    # instead of guessing the items' place from the tile outline's shape.
+    loot_beams: BooleanParam = BooleanParam(True)
+    beam_snap_px: IntParam = IntParam(45)              # a pile point takes the beam glow this close
 
 
 # Opponent Information health bar (RuneLite colours, drawn at ~90% opacity).
@@ -991,6 +996,43 @@ class BotExecutor(HumanMixin, Bot):
         yy, xx = np.ogrid[:h, :w]
         return mask & (((xx - px) ** 2 + (yy - py) ** 2) <= r * r)
 
+    def _beam_spots(self, sc=None) -> list[tuple[int, int]]:
+        """Middles of the loot beams' glows (purple-tinted, not saturated like the outline:
+        measured Dec 11 inside the tile ~(66,33,56), grass ~(57,46,14); raw chicken's pink
+        has blue about equal to green and stays out)."""
+        if not self.cfg.loot_beams.value:
+            return []
+        img = sc if sc is not None else self.client.get_filtered_screenshot()
+        a = np.asarray(img.convert("RGB")).astype(np.int16)
+        r, g, b = a[:, :, 0], a[:, :, 1], a[:, :, 2]
+        glow = (b - g >= 10) & (r - g >= 10) & ((r + b) // 2 - g <= 70)
+        glow[:142, :148] = False  # RuneLite's info panels
+        k = cv2.morphologyEx(glow.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        n, _, st, cen = cv2.connectedComponentsWithStats(k, 8)
+        return [(int(round(cen[i][0])), int(round(cen[i][1]))) for i in range(1, n)
+                if st[i][4] >= 25 and st[i][2] >= 6 and st[i][3] >= 4]
+
+    def _snap_to_beam(self, pts: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        """Put the nearest loot beam glow first (its middle is where the items lie); the
+        outline-based points stay behind it as fallbacks."""
+        if not pts:
+            return pts
+        try:
+            beams = self._beam_spots()
+        except Exception:
+            self.log.debug("beam look failed", exc_info=True)
+            return pts
+        x0, y0 = pts[0]
+        lim = self.cfg.beam_snap_px.value
+        near = [b for b in beams if abs(b[0] - x0) <= lim and abs(b[1] - y0) <= lim]
+        if not near:
+            self.count("no_beam")
+            return pts
+        bx, by = min(near, key=lambda b: (b[0] - x0) ** 2 + (b[1] - y0) ** 2)
+        self.log.debug(f"Loot beam at ({bx},{by}) ({abs(bx - x0) + abs(by - y0)} px from the outline guess)")
+        jit = [(bx + random.randint(-2, 2), by + random.randint(-2, 2)), (bx, by - 3), (bx, by + 3)]
+        return jit + pts
+
     def _loot_mask(self) -> np.ndarray:
         """Ground Items highlight (tile outlines + item names) as a pixel mask."""
         return hue_mask(self.client.get_filtered_screenshot(), self.cfg.loot_color.value)
@@ -1124,6 +1166,7 @@ class BotExecutor(HumanMixin, Bot):
                 pts = self._pile_points(now, around=self._player_point(), radius=60)
             if not pts:
                 return
+            pts = self._snap_to_beam(pts)
             if self.cfg.moving_aim.value:
                 res = self._world_take(pts, names)
                 if res == "ok":
@@ -1135,7 +1178,8 @@ class BotExecutor(HumanMixin, Bot):
                 # not taken (a monster on it, a wrong item, missed twice): the right-click menu
                 # lists everything on the tile - the reliable way (menu lines are read one by one)
                 time.sleep(random.uniform(0.3, 0.5))
-                pts = self._pile_points(self._loot_mask(), around=self._player_point(), radius=70) or pts
+                pts = self._snap_to_beam(
+                    self._pile_points(self._loot_mask(), around=self._player_point(), radius=70) or pts)
                 before_slots = self._free_slots()
                 before_items = self._count_items(names)
                 snap = self._inv_snap()
