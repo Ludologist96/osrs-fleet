@@ -87,8 +87,17 @@ class BotConfig(HabitsConfig):
     fire_move_tiles: RangeParam = RangeParam(1, 1)      # can't light here: step this far (1 tile is enough)
     fire_click_gap: RangeParam = RangeParam(0.15, 0.45)  # between tinderbox and log click
     fire_step_wait: RangeParam = RangeParam(0.3, 0.8)    # after a fire: a short look before the next log
-    fire_tile: StringParam = StringParam("")           # "x,y" where the fire lines start (empty = learnt from the first fires)
-    fire_lane_tiles: IntParam = IntParam(12)           # a line of fires this long: back to the fire spot, one row over
+    fire_tile: StringParam = StringParam("")           # no longer used (Dec 11: no fixed fire spot) - kept for old saved configs
+    fire_lane_tiles: IntParam = IntParam(12)           # no longer used (Dec 11) - kept for old saved configs
+    # Fire lines (Igor, Dec 11 2026: going back to one remembered fire spot every round met
+    # the old fires there - 33 "can't light" for 21 fires - and looked robotic). Now each
+    # round starts on a fresh tile near where it stands, on a row the screen shows free of
+    # fires toward the west (fires push the character west); blocked = one row aside.
+    fire_tile_px: FloatParam = FloatParam(29.0)        # one tile on screen at the home zoom (learnt from fire spacing)
+    fire_start_max: IntParam = IntParam(4)             # line start at most this many tiles from where it stands
+    fire_line_check: IntParam = IntParam(8)            # free tiles wanted west of the start (fewer logs: that many)
+    fire_flame_px: IntParam = IntParam(4)              # flame-coloured px around a tile = a fire there
+    fire_asides: IntParam = IntParam(4)                # rows aside for one log before a new line start
     xp_drop_match: FloatParam = FloatParam(0.75)       # firemaking XP drop icon match (= the fire is lit)
     bank_tile: RGBParam = RGBParam(0, 255, 0)  # colour the launcher highlights the bankers in (bank mode)
     # Object Markers colour of bank booths (the launcher recolours every marked booth to it,
@@ -1386,9 +1395,12 @@ class BotExecutor(HumanMixin, Bot):
                 self.log.debug(f"Fire lit after {time.time() - t0:.1f}s (XP drop)")
                 return "lit"
             t = self.my_tile(sc)
-            if tile0 and t and t[:2] != tile0[:2] and time.time() - t0 < 1.2:
-                tile0 = t  # too soon for a fire: it was still walking - watch from here
-            elif tile0 and t and t[:2] != tile0[:2]:
+            step = max(abs(t[0] - tile0[0]), abs(t[1] - tile0[1])) if tile0 and t else 0
+            if step > 1 and time.time() - t0 < 1.2:
+                tile0 = t  # more than one tile: it was still walking - watch from here
+            elif step:
+                # one tile = the step off a new fire, even right away (Dec 11: a fire lit within
+                # 1.2 s, its step was taken for walking and the bot waited 60 s for nothing)
                 self.log.debug(f"Fire lit after {time.time() - t0:.1f}s (stepped {tile0[:2]} -> {t[:2]})")
                 return "lit"
             if not tile0:
@@ -1418,47 +1430,6 @@ class BotExecutor(HumanMixin, Bot):
             self.log.warning(f"Tile setting '{txt}' is not 'x,y': ignored")
             return None
 
-    FIRE_ROWS = (0, 1, -1, 2, -2, 3, -3)
-
-    def _fire_lane_start(self):
-        """Where the next line of fires starts: the fire spot, on the current row."""
-        fx, fy = self._fire_spot
-        dy = self.FIRE_ROWS[self._fire_row % len(self.FIRE_ROWS)]
-        return fx, fy + dy, 0
-
-    def _next_row(self) -> bool:
-        """Move on to the next row that hasn't failed twice. False (and the fire spot is
-        dropped, to look for a new one) when every row keeps failing."""
-        fails = getattr(self, "_row_fails", {})
-        for _ in range(len(self.FIRE_ROWS)):
-            self._fire_row += 1
-            dy = self.FIRE_ROWS[self._fire_row % len(self.FIRE_ROWS)]
-            if fails.get(dy, 0) < 2:
-                return True
-        self.log.warning(f"Every row at the fire spot {self._fire_spot} is blocked: looking for a new spot")
-        self._bad_spots = getattr(self, "_bad_spots", set()) | {self._fire_spot}
-        self._fire_spot = None
-        self._scout = None
-        self._row_fails = {}
-        return False
-
-    def _to_fire_spot(self, why: str) -> None:
-        if not getattr(self, "_fire_spot", None):
-            return
-        target = self._fire_lane_start()
-        cur = self.my_tile()
-        if cur and abs(cur[0] - target[0]) <= 1 and abs(cur[1] - target[1]) <= 1:
-            return
-        self.log.info(f"To the fire spot ({why}): {target[0]}, {target[1]}")
-        prev = self.activity
-        self.set_activity("walking")
-        try:
-            # near enough is fine: the line starts wherever it stands (a 1-tile minimap
-            # click often lands next to the target - that once took 35 s of tiny clicks)
-            self.walk_to_tile(target, tol=1.2, label="the fire spot", max_clicks=5)
-        finally:
-            self.set_activity(prev or "firemaking")
-
     def _settle(self, timeout: float = 4.0) -> None:
         """Wait until the character stands still (a walk or step finished): a tile change
         while it still walks would look like "the fire is lit"."""
@@ -1480,54 +1451,174 @@ class BotExecutor(HumanMixin, Bot):
             else:
                 last, same = t, 0
 
-    def _scout_next(self) -> bool:
-        """No fire spot yet and the fire can't be lit here: walk to the next spot on open
-        ground around the trees (rings 4-9 tiles out, random order). False when every
-        candidate was tried."""
-        home = getattr(self, "_home_tile", None) or self.my_tile()
-        if not home:
+    # ------------------------------------------------------------ fires on the screen
+    # The camera looks straight down (home view); the compass gives the turn. One world tile
+    # is fire_tile_px on screen (learnt from the spacing of the fires it sees).
+    FLAME_AREA = (4, 4, 415, 332)      # window coords: game view, right part left out (XP drops have a flame icon)
+    # RuneLite info panels top-left, the XP tracker's flame icon top-right
+    FLAME_SKIP = ((0, 0, 148, 142), (380, 0, 415, 50))
+
+    def _axes(self, sc=None):
+        """(east, south) screen vectors of one world tile."""
+        th = self.minimap_turn(sc)
+        if th is None:
+            th = getattr(self, "_last_turn", 0.0)
+        self._last_turn = th
+        t = float(getattr(self, "_tile_px", None) or self.cfg.fire_tile_px.value)
+        return (math.cos(th) * t, math.sin(th) * t), (-math.sin(th) * t, math.cos(th) * t)
+
+    def _flame_mask(self, sc):
+        """Bright yellow-orange pixels (fire flames; measured Dec 11: hue 20-37, sat 190+)."""
+        import cv2
+        import numpy as np
+        hsv = cv2.cvtColor(np.asarray(sc.convert("RGB")), cv2.COLOR_RGB2HSV)
+        m = (hsv[:, :, 0] >= 15) & (hsv[:, :, 0] <= 36) & (hsv[:, :, 1] >= 150) & (hsv[:, :, 2] >= 160)
+        x1, y1, x2, y2 = self.FLAME_AREA
+        keep = np.zeros_like(m)
+        keep[y1:y2, x1:x2] = True
+        for a, b, c, d in self.FLAME_SKIP:
+            keep[b:d, a:c] = False
+        # the character's own outfit has a few orange pixels (seen: 35 px on its head)
+        px, py = self.PLAYER_PT
+        keep[max(0, py - 26):py + 12, max(0, px - 12):px + 12] = False
+        return m & keep
+
+    def _fires(self, mask) -> list[tuple[float, float, int]]:
+        """(x, y, px) of each flame blob on the screen (a burning fire is ~150 px; a fire
+        flickers down to ~25)."""
+        import cv2
+        import numpy as np
+        n, _, st, cen = cv2.connectedComponentsWithStats(
+            cv2.dilate(mask.astype(np.uint8), np.ones((5, 5), np.uint8)), 8)
+        return [(float(cen[i][0]), float(cen[i][1]), int(st[i][4])) for i in range(1, n)
+                if st[i][4] >= int(self.cfg.fire_flame_px.value) * 5]
+
+    def _learn_tile_px(self, fires) -> None:
+        """Neighbouring fires of a line are one tile apart: their spacing = the tile size."""
+        import numpy as np
+        pts = [np.array(f[:2]) for f in fires if f[2] >= 60]  # whole fires, not specks
+        ds = []
+        for i in range(len(pts)):
+            near = [float(np.hypot(*(pts[i] - pts[j]))) for j in range(len(pts)) if j != i]
+            d = min(near) if near else 0
+            if 18 <= d <= 45:
+                ds.append(d)
+        if len(ds) >= 2:
+            seen = (getattr(self, "_tile_seen", []) + [float(np.median(ds))])[-9:]
+            self._tile_seen = seen
+            self._tile_px = float(np.median(seen))
+
+    @staticmethod
+    def _fire_near(fires, pt, tile: float) -> bool:
+        """A fire on that tile: a flame blob within ~0.6 tile of its middle (the view follows
+        the character smoothly, so mid-step everything is up to half a tile off)."""
+        return any(math.hypot(x - pt[0], y - pt[1]) <= 0.6 * tile for x, y, _ in fires)
+
+    def _in_area(self, pt) -> bool:
+        x1, y1, x2, y2 = self.FLAME_AREA
+        if not (x1 + 6 <= pt[0] <= x2 - 6 and y1 + 6 <= pt[1] <= y2 - 6):
             return False
-        if getattr(self, "_scout", None) is None:
-            # fires push the character west, so a spot needs open ground to its west
-            spots = []
-            for r in (6, 4, 8):
-                ring = [(home[0] + dx * r, home[1] + dy * r)
-                        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))]
-                random.shuffle(ring)
-                spots += ring
-            bad = getattr(self, "_bad_spots", set())
-            self._scout = [p for p in spots
-                           if all(abs(p[0] - b[0]) + abs(p[1] - b[1]) > 2 for b in bad)]
-        while self._scout:
-            tx, ty = self._scout.pop(0)
-            self.log.info(f"Looking for a fire spot: trying {tx}, {ty}")
-            if self.walk_to_tile((tx, ty, 0), tol=1.0, label="a possible fire spot", max_clicks=4):
-                return True
-        self.log.warning("No fire spot found around the trees")
-        return False
+        return not any(a <= pt[0] <= c and b <= pt[1] <= d for a, b, c, d in self.FLAME_SKIP)
+
+    def _free_run(self, fires, start, west, tile: float, n: int) -> int:
+        """Tiles free of fire from `start` going west (start included), up to n. A tile that
+        can't be seen (under an info panel, off the view) counts as free - the game will say."""
+        for k in range(n):
+            p = (start[0] + k * west[0], start[1] + k * west[1])
+            if self._in_area(p) and self._fire_near(fires, p, tile):
+                return k
+        return n
+
+    def _rows_around(self, sc, dxs, dys, need: int):
+        """[(dx, dy, free tiles west)] for tiles dx east / dy south of the character."""
+        fires = self._fires(self._flame_mask(sc))
+        self._learn_tile_px(fires)
+        e, so = self._axes(sc)
+        tile = math.hypot(*e)
+        px, py = self.PLAYER_PT
+        out = []
+        for dy in dys:
+            for dx in dxs:
+                pt = (px + dx * e[0] + dy * so[0], py + dx * e[1] + dy * so[1])
+                out.append((dx, dy, self._free_run(fires, pt, (-e[0], -e[1]), tile, need)))
+        return out
+
+    def _walk_rel(self, dx: int, dy: int, why: str) -> None:
+        """Walk to the tile dx east / dy south of where it stands (minimap click)."""
+        cur = self.my_tile()
+        if not cur or (dx == 0 and dy == 0):
+            return
+        target = (cur[0] + dx, cur[1] - dy, cur[2] if len(cur) > 2 else 0)
+        prev = self.activity
+        self.set_activity("walking")
+        try:
+            self.walk_to_tile(target, tol=0.6, label=why, max_clicks=3)
+        finally:
+            self.set_activity(prev or "firemaking")
+
+    def _go_line_start(self, n_logs: int) -> None:
+        """A fresh place for this round's line of fires: a tile near where it stands with free
+        ground (no fires on the screen) toward the west. Not the same place as last round."""
+        need = max(3, min(n_logs, int(self.cfg.fire_line_check.value)))
+        rng = int(self.cfg.fire_start_max.value)
+        try:
+            sc = self.client.get_screenshot()
+            rows = self._rows_around(sc, range(-2, rng + 1), range(-rng, rng + 1), need)
+        except ScriptTerminationException:
+            raise
+        except Exception:
+            self.log.warning("Couldn't look for fires on the screen: lighting where it stands", exc_info=True)
+            return
+        cur = self.my_tile()
+        last = getattr(self, "_last_start", None)
+        best = None
+        for dx, dy, free in rows:
+            score = -3.0 * free + math.hypot(dx, dy) + random.uniform(0, 2.5)
+            if free < need:
+                score += 8
+            if cur and last and abs(cur[0] + dx - last[0]) <= 1 and abs(cur[1] - dy - last[1]) <= 1:
+                score += 6  # a new place each round
+            if best is None or score < best[0]:
+                best = (score, dx, dy, free)
+        if best is None:
+            return
+        _, dx, dy, free = best
+        self.log.info(f"Fire line start: {dx:+d} east, {dy:+d} south of here ({free} free tiles west, "
+                      f"tile {getattr(self, '_tile_px', None) or self.cfg.fire_tile_px.value:.0f}px)")
+        self._walk_rel(dx, dy, "the fire line start")
+        if cur:
+            self._last_start = (cur[0] + dx, cur[1] - dy)
+
+    def _step_aside(self) -> bool:
+        """The tile is blocked (a fire, an object): one row north or south - the side with
+        more free ground to the west on the screen. False when nothing looks free."""
+        try:
+            sc = self.client.get_screenshot()
+            rows = self._rows_around(sc, (0,), (-1, 1, -2, 2), 6)
+        except ScriptTerminationException:
+            raise
+        except Exception:
+            self.log.debug("fire check failed", exc_info=True)
+            rows = [(0, random.choice((-1, 1)), 1)]
+        rows.sort(key=lambda r: -r[2] + 0.8 * abs(r[1]) + random.uniform(0, 0.6))
+        _, dy, free = rows[0]
+        if free == 0:
+            return False
+        self.log.info(f"Can't light here: one row {'south' if dy > 0 else 'north'}"
+                      f"{' (2 rows)' if abs(dy) == 2 else ''} ({free} free tiles west)")
+        self._walk_rel(0, dy, "the next row")
+        return True
 
     def burn_logs(self) -> int:
-        """Light every log in the inventory, one after another, in lines starting at the
-        fire spot (a `fire_tile` setting, or the tile where the first fires of the run lit
-        fine). Each fire moves the character one tile; after `fire_lane_tiles` it walks
-        back to the fire spot one row over."""
+        """Light every log in the inventory, one after another. The line starts on a fresh
+        tile near where it stands (no fires toward the west on the screen); each fire moves
+        the character one tile west; a blocked tile -> one row aside and carry on."""
         name = self.cfg.log_type.name
         burned = 0
-        if not hasattr(self, "_fire_spot"):
-            self._fire_spot = self._parse_tile(self.cfg.fire_tile.value)
-            self._fire_row = 0
-            self._row_fails = {}
-            # how many fires fit in a line before something blocks it (learnt)
-            self._lane_len = int(self.cfg.fire_lane_tiles.value)
-            if self._fire_spot:
-                self.log.info(f"Fire spot from the settings: {self._fire_spot}")
         self.set_activity("firemaking")
-        self._to_fire_spot("inventory full")
         self._settle()
-        lane_start = self.my_tile()
-        row_fires = 0      # fires lit on this line so far
-        clean_streak = 0   # fires lit in a row without a step aside (to learn a fire spot)
-        streak_start = None
+        self._go_line_start(len(self._inv(name)))
+        self._settle()
         logs = []
         for _ in range(28):
             if self.terminate:
@@ -1548,17 +1639,10 @@ class BotExecutor(HumanMixin, Bot):
                 self._tinder = self.inv_slot(found[0])
                 self.log.info(f"Tinderbox in inventory slot at {self._tinder.bounding_box[:2]}")
             self.set_activity("firemaking")
-            # a long line: back to the fire spot, next row
-            if self._fire_spot and row_fires >= self._lane_len:
-                self._next_row()
-                self._to_fire_spot(f"line of {row_fires} fires done")
-                self._settle()
-                lane_start = self.my_tile()
-                row_fires = 0
             lit = False
-            moves = 0
+            asides = 0
+            restarted = False
             misses = 0
-            here = self.my_tile()  # the tile this log is lit from (before any step aside)
             while not self.terminate:
                 log = random.choice(logs[:3])  # not always the first one
                 drops = self._xp_drops()
@@ -1583,40 +1667,15 @@ class BotExecutor(HumanMixin, Bot):
                         continue
                     misses = 0  # missed 3 times here: maybe the tile is the problem
                 # 'cant' (or many misses): a fire / object is on this tile
-                clean_streak = 0
-                self.set_activity("walking")
-                if not self._fire_spot:
-                    # no fire spot yet: try open ground around the trees, spot by spot
-                    if not self._scout_next():
+                asides += 1
+                if asides > int(self.cfg.fire_asides.value) or not self._step_aside():
+                    if restarted:
                         break
-                    moves = 0
-                elif moves < 6:
-                    # the line is blocked (trees, old fires): next row, not a random step
-                    # onto the fires just lit
-                    moves += 1
-                    dy = self.FIRE_ROWS[self._fire_row % len(self.FIRE_ROWS)]
-                    if row_fires == 0:
-                        self._row_fails[dy] = self._row_fails.get(dy, 0) + 1
-                    else:
-                        # next lines stop before the block: the usual line length seen
-                        # (median of the last few, at least 4 - one short line is no rule)
-                        self._lane_seen = (getattr(self, "_lane_seen", []) + [row_fires])[-5:]
-                        srt = sorted(self._lane_seen)
-                        self._lane_len = max(4, min(int(self.cfg.fire_lane_tiles.value), srt[len(srt) // 2]))
-                    self.log.info(f"Can't light a fire here (line of {row_fires}): next row")
-                    if self._next_row():
-                        self._to_fire_spot("line blocked")
-                    elif not self._scout_next():
-                        self.set_activity("firemaking")
-                        break
-                    lane_start = self.my_tile()
-                    row_fires = 0
-                else:
-                    self.set_activity("firemaking")
-                    break
+                    restarted, asides = True, 0
+                    self.log.info("Rows around are blocked: a new place for the line")
+                    self._go_line_start(len(logs))
                 self._settle()
                 self.set_activity("firemaking")
-                here = self.my_tile()
                 logs = self._inv(name) or logs
             if lit:
                 used = self.inv_slot(log)
@@ -1626,27 +1685,14 @@ class BotExecutor(HumanMixin, Bot):
                 self._tinder = None  # check where the tinderbox is next time
                 break
             burned += 1
-            row_fires += 1
-            clean_streak = clean_streak + 1 if moves == 0 else 1
-            if clean_streak == 1:
-                streak_start = here
             self.count("burned")
             self.log.info(f"Fire lit ({self.counts.get('burned', 0)} so far)")
-            if not self._fire_spot and clean_streak >= 5 and streak_start:
-                # five fires in a line lit fine from there: that's the fire spot
-                self._fire_spot = (streak_start[0], streak_start[1])
-                self._fire_row = 0
-                self._row_fails = {}
-                self._lane_len = int(self.cfg.fire_lane_tiles.value)
-                lane_start, row_fires = streak_start, clean_streak
-                self.log.info(f"Fire spot learnt: {self._fire_spot} (5 fires in a line lit from there)")
             # the character steps off the fire now; a log click during that step is often
             # ignored by the game (tinderbox stays selected): let it finish first. The
             # tinderbox can be picked up meanwhile (selecting doesn't stop the step), and
             # the short look (fire_step_wait) counts from the moment the fire lit.
             t_lit = time.time()
-            lane_done = bool(self._fire_spot) and row_fires >= self._lane_len  # a walk comes next
-            if logs and not lane_done and random.random() < 0.85:
+            if len(logs) and random.random() < 0.85:
                 try:
                     self.click_inv(self._tinder)
                     if not self._wait_selected(self._tinder, True, 0.5):
@@ -1662,7 +1708,6 @@ class BotExecutor(HumanMixin, Bot):
             if rest > 0:
                 time.sleep(rest)
             self.control.propose_break()
-        self._fire_row += 1  # next inventory: the next row (old fires may still burn)
         self._last_used = None
         self.set_activity("working")
         return burned
