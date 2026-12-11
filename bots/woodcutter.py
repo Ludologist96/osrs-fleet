@@ -164,6 +164,8 @@ class BotExecutor(HumanMixin, Bot):
         self.cfg: BotConfig = config
         self.log = get_logger('WoodcutterBot')
         self.consecutive_failures = 0
+        self.exit_reason: str | None = None  # why it stopped by itself (the launcher reads it)
+        self._inv_full_seen = False
         self.tree_index = 0  # Used to cycle through tree tiles
         self.tree_waits = 0  # drop mode: waits in a row with no marked tree
         self.camera = Camera(self.client, self.cfg.zoom_min.value, self.cfg.zoom_max.value,
@@ -239,8 +241,10 @@ class BotExecutor(HumanMixin, Bot):
                             self.note_action()
                             self.maybe_camera_fidget()
                             self.maybe_forced_break("max_trees_before_forced_break")
+                        self._inv_full_seen = False
                         self.chop_tree()
-                        self._note_tree_spot()
+                        if not self._inv_full_seen:  # a full inventory returns without a tree click
+                            self._note_tree_spot()
                         self.chopped_once = True
                         self.tree_waits = 0
                     except ScriptTerminationException:
@@ -252,48 +256,34 @@ class BotExecutor(HumanMixin, Bot):
                             self._close_bank()
                         if self._lost_check():
                             return
-                        if True:  # drop and bank mode alike (bank mode used to walk the old route here)
-                            # Marked trees are stumps (their marker disappears): wait for respawn.
-                            self.tree_waits += 1
-                            self.set_activity("waiting for trees")
-                            if self.tree_waits > self.cfg.max_tree_waits.value:
-                                self.log.error(f"No marked tree for {self.tree_waits} tries in a row. Stopping.")
-                                return
-                            # firemaking drifts away from the trees (one tile per fire): go back
-                            if self.tree_waits >= 1 and self._go_trees(max_tiles=3):
-                                self.tree_waits = 0
-                                continue
-                            # all stumps: a good moment to wander a few steps
-                            if self.tree_waits >= 2 and self.maybe_walk_away(prefer=True):
-                                continue
-                            # look around on the 2nd and 3rd miss (trees out of view); after that
-                            # they're stumps growing back - a person just waits, glancing around
-                            # now and then (Edgeville yews, Dec 2026: 31 turns in one 45 s wait)
-                            every = max(1, self.cfg.camera_search_every.value)
-                            if self.cfg.camera_search.value and (
-                                    2 <= self.tree_waits <= 3
-                                    or (self.tree_waits > 3 and (self.tree_waits - 3) % every == 0)):
-                                self.camera.search(self.cfg.camera_search_time.value, self.tree_waits - 1)
-                            wait = self.cfg.tree_respawn_wait.choose()
-                            self.log.info(f"No marked tree available ({e}); waiting {wait:.1f}s "
-                                          f"({self.tree_waits}/{self.cfg.max_tree_waits.value})")
-                            time.sleep(wait)
-                            self.control.propose_break()
+                        # drop and bank mode alike: marked trees are stumps (marker gone) - wait for respawn
+                        self.tree_waits += 1
+                        self.set_activity("waiting for trees")
+                        if self.tree_waits > self.cfg.max_tree_waits.value:
+                            self.log.error(f"No marked tree for {self.tree_waits} tries in a row. Stopping.")
+                            self.exit_reason = "no_trees"
+                            return
+                        # firemaking drifts away from the trees (one tile per fire): go back
+                        if self.tree_waits >= 1 and self._go_trees(max_tiles=3):
+                            self.tree_waits = 0
                             continue
-                        if self.cfg.camera_search.value:
-                            # maybe the trees are just out of view: look around once first
-                            self.camera.search(self.cfg.camera_search_time.value, 1)
-                            try:
-                                self.chop_tree()
-                                continue
-                            except ScriptTerminationException:
-                                raise
-                            except Exception:
-                                pass
-                        self.log.warning(f"Did we die or something? walking to trees: {e}")
-                        self.set_activity("walking")
-                        self.mover.execute_route(self.cfg.bank_to_trees)
-                        self.chop_tree()
+                        # all stumps: a good moment to wander a few steps
+                        if self.tree_waits >= 2 and self.maybe_walk_away(prefer=True):
+                            continue
+                        # look around on the 2nd and 3rd miss (trees out of view); after that
+                        # they're stumps growing back - a person just waits, glancing around
+                        # now and then (Edgeville yews, Dec 2026: 31 turns in one 45 s wait)
+                        every = max(1, self.cfg.camera_search_every.value)
+                        if self.cfg.camera_search.value and (
+                                2 <= self.tree_waits <= 3
+                                or (self.tree_waits > 3 and (self.tree_waits - 3) % every == 0)):
+                            self.camera.search(self.cfg.camera_search_time.value, self.tree_waits - 1)
+                        wait = self.cfg.tree_respawn_wait.choose()
+                        self.log.info(f"No marked tree available ({e}); waiting {wait:.1f}s "
+                                      f"({self.tree_waits}/{self.cfg.max_tree_waits.value})")
+                        time.sleep(wait)
+                        self.control.propose_break()
+                        continue
                 
                 # Wait a bit before checking status again (looks sooner when the tree falls)
                 self._chop_wait()
@@ -309,6 +299,9 @@ class BotExecutor(HumanMixin, Bot):
             except Exception as e:
                 if self.terminate:
                     break
+                if self.exit_reason == "drop_failed":  # shift-click drop off: retrying can't help
+                    self.log.critical(f"{e}. Stopping.")
+                    return
                 if self.recover_window(e):  # RuneLite restarted: back in, carry on
                     self.consecutive_failures = 0
                     continue
@@ -317,6 +310,7 @@ class BotExecutor(HumanMixin, Bot):
                 
                 if self.consecutive_failures > self.cfg.max_retries.value:
                     self.log.critical(f"Failed {self.consecutive_failures} times in a row. Exiting.")
+                    self.exit_reason = "errors"
                     return
                 else:
                     self.log.warning(f"Retry attempt {self.consecutive_failures}/{self.cfg.max_retries.value}")
@@ -1043,6 +1037,7 @@ class BotExecutor(HumanMixin, Bot):
                 # a full inventory can't chop (Dec 10: 4-6 tree clicks with 28/28 before the
                 # bank trip): back to the main loop, which banks / drops
                 self.log.info("Inventory is full: no more tree clicks")
+                self._inv_full_seen = True  # the caller must not take this spot for the tree spot
                 return True
             # trees well inside the view: one cut off at the top edge was lost between the
             # looks ("target gone" at y 20)
@@ -1811,8 +1806,12 @@ class BotExecutor(HumanMixin, Bot):
                     if getattr(self, "_burn_at", None) is None:
                         lo, hi = self.cfg.burn_at.value
                         self._burn_at = random.randint(int(lo), int(hi))
-                    logs = self.client.get_inv_items([self.cfg.log_type.name], min_confidence=0.9,
-                                                     verify_tab=False)
+                    # logs = every slot but the kept tools (axe, tinderbox): counting only
+                    # log_type ("Willow logs") never reached burn_at when other trees were
+                    # cut, and it lit only at 28
+                    keep = self.client.get_inv_items(list(self.cfg.keep_items.value), min_confidence=0.9,
+                                                     verify_tab=False) if self.cfg.keep_items.value else []
+                    logs = [None] * max(0, used - len(keep))
                     if len(logs) >= self._burn_at:
                         self.log.info(f"{len(logs)} logs (lighting at {self._burn_at})")
                         self._burn_at = None  # a new number for the next round
@@ -1857,16 +1856,35 @@ class BotExecutor(HumanMixin, Bot):
                     row.reverse()
                 order += row
             self.log.info(f"Dropping {len(order)} items (keeping {len(keep)})")
-            try:
-                keyboard.press('shift')
-                for rect in order:
-                    self.click_inv(rect)
-                    time.sleep(random.uniform(0.1, 0.3))
-            finally:
-                keyboard.release('shift')
-            self.count("dropped", len(order))
+            total, dropped = len(order), 0
+            for attempt in range(2):
+                try:
+                    keyboard.press('shift')
+                    for rect in order:
+                        self.click_inv(rect)
+                        time.sleep(random.uniform(0.1, 0.3))
+                finally:
+                    keyboard.release('shift')
+                # check the drops took (like the fisher): the cursor on a slot makes it look
+                # used, so move it off first; the game drops on its next tick
+                self._mouse_off_inventory()
+                time.sleep(random.uniform(0.5, 0.8))
+                still = {(u.start_x, u.start_y) for u in inventory.used_slots(self.client.get_screenshot())}
+                left = [r for r in order if (r.start_x, r.start_y) in still]
+                dropped += len(order) - len(left)
+                if not left:
+                    break
+                self.log.info(f"{len(left)} drop click(s) didn't take: clicking them again")
+                order = left
+            self.count("dropped", dropped)
             self._last_used = None
-            self.log.info("Inventory dropped")
+            if dropped == 0:
+                # nothing left the inventory at all: without shift-click drop a click
+                # "Use"s the log - the inventory stays full and the bot would loop forever
+                self.exit_reason = "drop_failed"
+                raise RuntimeError("no drop click dropped anything - is shift-click drop on?")
+            self.log.info(f"Dropped {dropped} of {total}"
+                          + (f" ({total - dropped} still there)" if dropped < total else ""))
         except ScriptTerminationException:
             raise
         except Exception as e:

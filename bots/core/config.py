@@ -1,6 +1,7 @@
 from .cfg_types import RGBParam, RangeParam, BreakCfgParam, WaypointParam, RouteParam, ItemParam, ItemListParam
 from .cfg_types import TYPES as CFG_TYPES
 import json
+import logging
 from typing import Any, Dict, Union
 
 # Define a type map for JSON import/export
@@ -34,7 +35,10 @@ class BotConfigMixin:
         """
         for key, value in config.items():
             if not hasattr(self, key):
-                raise KeyError(f"Config key '{key}' not found in bot configuration.")
+                # a saved config with a field the bot no longer has (removed / renamed):
+                # skip it instead of refusing to start, so dead fields can be deleted
+                logging.getLogger("BotConfig").info(f"Ignoring unknown saved config key '{key}'")
+                continue
             
             current_value = getattr(self, key)
             

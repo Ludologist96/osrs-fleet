@@ -38,6 +38,22 @@ SPREAD_RUNTIME = 0.10
 
 _lock = threading.RLock()
 
+# Why a bot ended by itself (its exit_reason) -> (restart it?, run status when not, text
+# for the launcher page and Telegram). A reason missing here = a crash: restarted up to
+# 3 times. Bots: add new reasons here.
+EXIT_REASONS = {
+    "died": (False, "dead", "the character died; bot stopped, left it there"),
+    "out_of_supplies": (False, "error", "out of feathers / bait - logged out, needs new supplies"),
+    "done": (False, "done", "bot finished its job"),
+    "stuck": (False, "error", "stuck on a step it can't do - see its log"),
+    "drop_failed": (False, "error", "drop clicks didn't drop anything - is shift-click drop on for this account?"),
+    "bank_failed": (True, "error", "banking failed twice in a row"),
+    "cook_failed": (True, "error", "cooking failed"),
+    "login_failed": (True, "error", "logged out and couldn't log back in"),
+    "no_trees": (True, "error", "no marked tree for a long time"),
+    "errors": (True, "error", "too many errors in a row"),
+}
+
 # Pseudo-bot: only log the accounts in (random F2P world) so you can move them
 # by hand in the screen view. No bot runs; "Stop" just ends the entry.
 FREEROAM = "freeroam"
@@ -132,9 +148,55 @@ def _random_event_notification() -> str:
                 '"flash":"SOLID_TWO_SECONDS","flashColor":"#5A00FF00","sendWhenFocused":true}')
 
 
+# RuneLite's own default Ground Items hidden list
+GROUNDITEMS_HIDDEN_DEFAULT = ["Vial", "Ashes", "Coins", "Bones", "Bucket", "Jug", "Seaweed"]
+
+
+def _baseline() -> dict:
+    """Bot-related plugin lists reset to a known state before a bot's own needs go on
+    top. RuneLite settings belong to the slot, not the bot: without this, what the last
+    bot on a slot switched on stayed on for the next one (Dec 2026 review: the slayer's
+    cow/chicken highlights and hidden items under a woodcutter, Tutorial Island's cyan
+    "Fishing spot" over the fisher's spot tiles, "Banker" hulls everywhere)."""
+    return {"npcindicators.npcToHighlight": "",
+            "grounditems.highlightedItems": "",
+            "grounditems.hiddenItems": ", ".join(GROUNDITEMS_HIDDEN_DEFAULT),
+            # nothing drawn on the ground unless a bot asks for it (labels confuse the CV)
+            "grounditems.showHighlightedOnly": "true",
+            "grounditems.showLootbeamForHighlighted": "false",
+            "grounditems.deprioritizeHiddenItems": "false",
+            "grounditems.highlightTiles": "false"}
+
+
+# RuneLite's defaults of the baseline keys: a key missing from the profile has this value
+# (so a slot that never had it set isn't restarted for nothing)
+_RL_DEFAULTS = {"npcindicators.npcToHighlight": "", "grounditems.highlightedItems": "",
+                "grounditems.hiddenItems": ", ".join(GROUNDITEMS_HIDDEN_DEFAULT),
+                "grounditems.showHighlightedOnly": "false",
+                "grounditems.showLootbeamForHighlighted": "false",
+                "grounditems.deprioritizeHiddenItems": "false", "grounditems.highlightTiles": "false"}
+
+
+def rl_changes(bot: str, cfg: dict, current: dict) -> dict:
+    """The settings from bot_rl_settings that differ from slot's current ones."""
+    return {k: v for k, v in bot_rl_settings(bot, cfg, current).items()
+            if current.get(k, _RL_DEFAULTS.get(k)) != v}
+
+
+def _hidden_plus(extra) -> list[str]:
+    hidden = list(GROUNDITEMS_HIDDEN_DEFAULT)
+    for h in extra:
+        h = (h or "").strip()
+        if h and h.lower() not in {x.lower() for x in hidden}:
+            hidden.append(h)
+    return hidden
+
+
 def bot_rl_settings(bot: str, cfg: dict, current: dict) -> dict:
     """RuneLite settings a bot needs, made from its saved config (so its targets/loot
-    are set in one place: the bot's settings)."""
+    are set in one place: the bot's settings). Every known bot starts from _baseline()."""
+    if bot not in ("slayer", "woodcutter", "fisher", "tutorial_island"):
+        return {}
     # every bot: the World Location plugin (Plugin Hub) shows the character's tile in the
     # top-left corner (core/position.py reads it to walk back to the work area)
     hub = [p.strip() for p in current.get("runelite.externalPlugins", "").split(",") if p.strip()]
@@ -158,6 +220,7 @@ def bot_rl_settings(bot: str, cfg: dict, current: dict) -> dict:
            # NPC's name - and removes Talk-to/Dismiss from other players' events
            "runelite.randomeventplugin": "true", "randomevents.removeMenuOptions": "true",
            "randomevents.notifyAll": _random_event_notification()}
+    loc.update(_baseline())
     if bot == "tutorial_island":
         # the tutorial bot talks to these NPCs (cyan hulls), fights rats/a chicken
         # (Opponent Information health bar) and checks it reached the mainland (tile)
@@ -184,7 +247,9 @@ def bot_rl_settings(bot: str, cfg: dict, current: dict) -> dict:
                      # the "Fishing" box (the bot reads it) stays through a cook + bank trip
                      "fishing.statTimeout": "15",
                      "fishing.overlayColor": _argb(sc["rgb"] if sc else (0, 140, 255)),
-                     "runelite.objectindicatorsplugin": "true"})
+                     "runelite.objectindicatorsplugin": "true",
+                     # the "Cooking" box tells the bot it is still cooking (is_cooking)
+                     "runelite.cookingplugin": "true"})
         # the fire: every Object Markers mark named "Fire" in the bot's fire colour (its own
         # colour, not the trees' magenta), and the Draynor fire by the bank marked on every
         # account (Igor marked it once on the test account, Dec 2026); the Barbarian Village one too
@@ -220,16 +285,19 @@ def bot_rl_settings(bot: str, cfg: dict, current: dict) -> dict:
             new = json.dumps(marks, separators=(",", ":"))
             if new != v:
                 want[k] = new
-        if val("drop_items", False) is False:
-            want.update({"runelite.npcindicatorsplugin": "true", "npcindicators.highlightHull": "true",
-                         "npcindicators.npcToHighlight": "Banker"})
-            bt = val("bank_tile")
-            want["npcindicators.npcColor"] = _argb(bt["rgb"] if bt else (0, 255, 0))
+        # bankers (the fallback when no booth is marked) always: the place picks bank or
+        # drop at run time (Barbarian Village drops whatever the saved setting says), so
+        # the saved setting can't tell whether the run will bank
+        want.update({"runelite.npcindicatorsplugin": "true", "npcindicators.highlightHull": "true",
+                     "npcindicators.npcToHighlight": "Banker"})
+        bt = val("bank_tile")
+        want["npcindicators.npcColor"] = _argb(bt["rgb"] if bt else (0, 255, 0))
         return want
-    if bot not in ("slayer", "woodcutter"):
-        return {}
     if bot == "woodcutter":
         val = lambda k, d=None: (cfg.get(k) or {}).get("value", d)
+        # the bot needs these whatever the mode: the Woodcutting box ("Woodcutting /
+        # NOT woodcutting" = is_woodcutting) and Object Markers (the marked trees)
+        loc = dict(loc, **{"runelite.woodcuttingplugin": "true", "runelite.objectindicatorsplugin": "true"})
         if val("drop_items", True) is False:
             # bank mode: the bot opens the bank on a banker - highlight them
             want = dict(loc)
@@ -264,15 +332,10 @@ def bot_rl_settings(bot: str, cfg: dict, current: dict) -> dict:
             # "Take Ashes" below "Walk here" (Ground Items hidden + deprioritized; nothing
             # else drawn, so tree/fire colours stay untouched)
             want = dict(loc)
-            hidden = [h.strip() for h in current.get("grounditems.hiddenItems", "").split(",") if h.strip()]
-            if "ashes" not in {h.lower() for h in hidden}:
-                hidden.append("Ashes")
             want.update({"runelite.grounditemsplugin": "true", "grounditems.showHighlightedOnly": "true",
-                         "grounditems.hiddenItems": ", ".join(hidden),
+                         "grounditems.hiddenItems": ", ".join(_hidden_plus(["Ashes"])),
                          "grounditems.deprioritizeHiddenItems": "true"})
             return want
-        return loc
-    if bot != "slayer":
         return loc
     val = lambda k, d=None: (cfg.get(k) or {}).get("value", d)
     want = dict(loc)
@@ -287,12 +350,11 @@ def bot_rl_settings(bot: str, cfg: dict, current: dict) -> dict:
         want["npcindicators.npcColor"] = _argb(colors[0]["value"]["rgb"])
     if val("loot", True):
         loot = list(val("loot_use") or []) + list(val("loot_keep") or [])
-        hidden = [h.strip() for h in current.get("grounditems.hiddenItems", "").split(",") if h.strip()]
         # junk that lies on the same piles (raw chicken, cowhide): hidden + "Deprioritize menu
-        # hidden items" pushes its Take below Walk here, so a left-click takes a wanted item
-        for h in val("ground_hide") or []:
-            if h.strip() and h.strip().lower() not in {x.lower() for x in hidden}:
-                hidden.append(h.strip())
+        # hidden items" pushes its Take below Walk here, so a left-click takes a wanted item.
+        # Made from RuneLite's default list each time, so an item taken out of ground_hide
+        # really comes off the list (it used to stay hidden for good)
+        hidden = _hidden_plus(val("ground_hide") or [])
         lower = {x.lower() for x in loot}
         want.update({
             "runelite.grounditemsplugin": "true",
@@ -524,35 +586,31 @@ class Launcher:
                     st = info.get("status") if info else None
                     if info:
                         self._note_info(n, info)
-                    if st not in ("running", "paused", None) and info.get("reason") == "died":
-                        # leave a dead character alone (no restart); Telegram sends an alert
-                        self._set(n, status="dead", msg="the character died; bot stopped, left it there",
-                                  activity_now=None, ran_s=time.time() - r.get("began_at", r["start_at"]))
-                    elif st not in ("running", "paused", None) and info.get("reason") == "out_of_supplies":
-                        # the fisher ran out of feathers / bait: it logged out; no restart
+                    reason = (info or {}).get("reason")
+                    final = EXIT_REASONS.get(reason)
+                    if st not in ("running", "paused", None) and final and not final[0]:
+                        # a reason that ends the run (died, out of supplies, done, ...): no restart
                         with _lock:
-                            self._final_counts(n, self.runs[str(n)])
-                        self._set(n, status="error", msg="out of feathers / bait - logged out, needs new supplies",
-                                  activity_now=None, ran_s=time.time() - r.get("began_at", r["start_at"]))
-                    elif st not in ("running", "paused", None) and info.get("reason") == "done":
-                        # the bot finished its job by itself (Tutorial Island: on the mainland)
-                        with _lock:
-                            self._final_counts(n, self.runs[str(n)])
-                        self._set(n, status="done", msg="bot finished its job", activity_now=None,
+                            if final[1] != "dead":
+                                self._final_counts(n, self.runs[str(n)])
+                        self._set(n, status=final[1], msg=final[2], why=reason, activity_now=None,
                                   ran_s=time.time() - r.get("began_at", r["start_at"]))
                     elif st not in ("running", "paused", None):
                         # stopped unexpectedly (bot app restarted by an update, or a crash):
                         # start it again a few times before giving up
                         # count only restarts close together (a crash loop), not one per update
                         restarts = r.get("restarts", 0) if now - r.get("last_restart", 0) < 900 else 0
-                        by_update = now - self.started_at < 240  # a code update, not a crash
+                        # a code update, not a crash (a bot that gave up with a reason isn't one)
+                        by_update = now - self.started_at < 240 and not final
+                        why = final[2] if final else (f"reason: {reason}" if reason else "crashed or no reason given")
                         if by_update or restarts < 3:
                             self._set(n, restarts=restarts if by_update else restarts + 1,
                                       last_restart=r.get("last_restart", 0) if by_update else now, resuming=True,
-                                      msg=f"bot stopped ({st}); restarting it")
+                                      why=reason or "", msg=f"bot stopped ({why}); restarting it")
                             threading.Thread(target=self._resume, args=(n, r["bot"]), daemon=True).start()
                         else:
-                            self._set(n, status="error", msg=f"bot stopped on its own ({st}) 3 times; see its log",
+                            self._set(n, status="error", why=reason or "",
+                                      msg=f"bot stopped on its own 3 times (last: {why}); see its log",
                                       activity_now=None, ran_s=time.time() - r.get("began_at", r["start_at"]))
 
     def _cancelled(self, n: int) -> bool:
@@ -585,16 +643,20 @@ class Launcher:
         if not acct or "levelup" in self.setup_done.get(acct, []):
             return
         self._set(n, msg="turning level-up pop-ups off (once per account)")
-        try:
-            res = _http("POST", f"{_app(n)}/api/session/setup?what=levelup", timeout=90)
-        except Exception as e:
-            res = {"ok": False, "error": str(e)}
-        if res.get("ok"):
-            with _lock:
-                self.setup_done.setdefault(acct, []).append("levelup")
-                self._save()
-        else:
-            self._set(n, msg=f"couldn't turn level-up pop-ups off ({res.get('error')}); trying next launch")
+        res = {}
+        for _ in range(2):
+            try:
+                res = _http("POST", f"{_app(n)}/api/session/setup?what=levelup", timeout=90)
+            except Exception as e:
+                res = {"ok": False, "error": str(e)}
+            if res.get("ok"):
+                with _lock:
+                    self.setup_done.setdefault(acct, []).append("levelup")
+                    self._save()
+                return
+        # Igor wants them off on every account (he had to say it twice): a failure stops
+        # the start like the NPC attack setting does (run error -> Telegram alert)
+        raise RuntimeError(f"couldn't turn level-up pop-ups off ({res.get('error') or res.get('now')})")
 
     def _npc_attack_setup(self, n: int, bot: str):
         """Igor (Dec 2026): no left-click attacks unless the bot is the slayer - a missed
@@ -660,6 +722,12 @@ class Launcher:
                 time.sleep(3)
             else:
                 raise RuntimeError("RuneLite has no saved login (copy the account's login to this slot)")
+            # the account name: read again now that RuneLite is up - at Launch time the
+            # window may not have been open yet, and with no name the in-game setup
+            # (level-up pop-ups off, NPC attack right-click) silently did nothing
+            name = title[len("RuneLite - "):].strip()
+            if name:
+                self._set(n, account=name)
             # bot app up
             for _ in range(40):
                 try:
@@ -673,7 +741,7 @@ class Launcher:
                 try:
                     bcfg = _http("GET", f"{_app(n)}/api/bot/{bot}/config")
                     cur = read_rl_settings(n)
-                    rl_change = {k: v for k, v in bot_rl_settings(bot, bcfg, cur).items() if cur.get(k) != v}
+                    rl_change = rl_changes(bot, bcfg, cur)
                 except Exception as e:
                     self._set(n, msg=f"couldn't read the bot's settings ({e})")
             # 3. not in game yet (or RuneLite settings to change): restart RuneLite on a
@@ -724,7 +792,18 @@ class Launcher:
 
     def _resume(self, n: int, bot: str):
         try:
+            # the same settings step as a fresh start: a setting changed in ⚙ Settings
+            # during the run (loot list, targets) reaches RuneLite too, not only the bot
+            try:
+                rl_change = rl_changes(bot, _http("GET", f"{_app(n)}/api/bot/{bot}/config"), read_rl_settings(n))
+            except Exception:
+                rl_change = {}
+            if rl_change:
+                self._fresh_client(n, rl_change)
             self._login(n, "couldn't get back into the game")
+            fit_window(n)
+            self._account_setup(n)
+            self._npc_attack_setup(n, bot)
             cfg = _http("GET", f"{_app(n)}/api/bot/{bot}/config")
             # a restart (update / crash) in the middle of a run: keep the run's start area
             # and fire spot (the bot walks back there first)

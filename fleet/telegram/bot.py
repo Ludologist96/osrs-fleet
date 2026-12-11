@@ -831,8 +831,9 @@ def watcher():
                     msgs.append(f"❌ {who} - {bot} gave up:\n   {msg}")
             elif st == "running":
                 if r.get("restarts", 0) > (p or {}).get("restarts", 0) and p is not None:
+                    why = msg[msg.find("(") + 1:msg.rfind(")")] if msg.startswith("bot stopped (") else ""
                     msgs.append(f"⚠️ {who}: {bot} stopped on its own, restarting it "
-                                f"({r['restarts']}/3).")
+                                f"({r['restarts']}/3)." + (f"\n   {why}" if why else ""))
                 if msg.startswith("restart failed") and msg != (p or {}).get("msg"):
                     if is_login(msg):
                         msgs.append(f"🔑 Login failed after a restart: {who}\n   {msg[len('restart failed: '):]}")
