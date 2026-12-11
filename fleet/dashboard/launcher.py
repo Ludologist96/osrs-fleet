@@ -258,6 +258,19 @@ def bot_rl_settings(bot: str, cfg: dict, current: dict) -> dict:
                 if new != v:
                     want[k] = new
             return want
+        if val("burn_logs", False):
+            # firemaking steps one row aside by clicking the ground next to the character:
+            # ashes of old fires lie there and a left-click would pick them up - push
+            # "Take Ashes" below "Walk here" (Ground Items hidden + deprioritized; nothing
+            # else drawn, so tree/fire colours stay untouched)
+            want = dict(loc)
+            hidden = [h.strip() for h in current.get("grounditems.hiddenItems", "").split(",") if h.strip()]
+            if "ashes" not in {h.lower() for h in hidden}:
+                hidden.append("Ashes")
+            want.update({"runelite.grounditemsplugin": "true", "grounditems.showHighlightedOnly": "true",
+                         "grounditems.hiddenItems": ", ".join(hidden),
+                         "grounditems.deprioritizeHiddenItems": "true"})
+            return want
         return loc
     if bot != "slayer":
         return loc

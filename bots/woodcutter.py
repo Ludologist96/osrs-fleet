@@ -1386,6 +1386,7 @@ class BotExecutor(HumanMixin, Bot):
         tile changes / the minimap moves). Returns 'lit' or 'failed'."""
         t0 = time.time()
         tile0 = self.my_tile()
+        self._fire_step = None  # (dx, dy) of the step off the fire, when seen
         ref = self._minimap_gray()
         tabbed = False
         while not self.terminate and time.time() - t0 < self.cfg.fire_timeout_max.value:
@@ -1402,6 +1403,7 @@ class BotExecutor(HumanMixin, Bot):
                 # one tile = the step off a new fire, even right away (Dec 11: a fire lit within
                 # 1.2 s, its step was taken for walking and the bot waited 60 s for nothing)
                 self.log.debug(f"Fire lit after {time.time() - t0:.1f}s (stepped {tile0[:2]} -> {t[:2]})")
+                self._fire_step = (t[0] - tile0[0], t[1] - tile0[1])
                 return "lit"
             if not tile0:
                 px, diff = self._shift(ref, self._minimap_gray())
@@ -1544,7 +1546,9 @@ class BotExecutor(HumanMixin, Bot):
         return out
 
     def _walk_rel(self, dx: int, dy: int, why: str) -> None:
-        """Walk to the tile dx east / dy south of where it stands (minimap click)."""
+        """Walk to the tile dx east / dy south of where it stands. Close by (up to 2 tiles):
+        a click on that ground tile in the game view, like a player (1-tile minimap clicks
+        landed on the wrong tile, Dec 11); farther, or when that missed: the minimap."""
         cur = self.my_tile()
         if not cur or (dx == 0 and dy == 0):
             return
@@ -1552,6 +1556,22 @@ class BotExecutor(HumanMixin, Bot):
         prev = self.activity
         self.set_activity("walking")
         try:
+            if max(abs(dx), abs(dy)) <= 2:
+                e, so = self._axes()
+                px, py = self.PLAYER_PT
+                cx, cy = px + dx * e[0] + dy * so[0], py + dx * e[1] + dy * so[1]
+                j = 0.22 * math.hypot(*e)
+                pt = (int(cx + random.gauss(0, j / 2)), int(cy + random.gauss(0, j / 2)))
+                pt = (max(int(cx - j), min(int(cx + j), pt[0])), max(int(cy - j), min(int(cy + j), pt[1])))
+                self.client.click(pt)
+                self._walked_at = time.time()
+                self._settle(3.0)
+                now = self.my_tile()
+                if now and now[0] == target[0] and now[1] == target[1]:
+                    self.log.debug(f"Stepped to {target[:2]} ({why}) with a ground click")
+                    return
+                self.log.info(f"Ground click for {why} landed on {now[:2] if now else '?'}, not "
+                              f"{target[:2]}: minimap")
             self.walk_to_tile(target, tol=0.6, label=why, max_clicks=3)
         finally:
             self.set_activity(prev or "firemaking")
@@ -1687,12 +1707,13 @@ class BotExecutor(HumanMixin, Bot):
             burned += 1
             self.count("burned")
             self.log.info(f"Fire lit ({self.counts.get('burned', 0)} so far)")
+            stepped = getattr(self, "_fire_step", None)
             # the character steps off the fire now; a log click during that step is often
             # ignored by the game (tinderbox stays selected): let it finish first. The
             # tinderbox can be picked up meanwhile (selecting doesn't stop the step), and
             # the short look (fire_step_wait) counts from the moment the fire lit.
             t_lit = time.time()
-            if len(logs) and random.random() < 0.85:
+            if len(logs) and random.random() < 0.85 and not (stepped and stepped[0] >= 0):
                 try:
                     self.click_inv(self._tinder)
                     if not self._wait_selected(self._tinder, True, 0.5):
@@ -1707,6 +1728,18 @@ class BotExecutor(HumanMixin, Bot):
             rest = max(self.cfg.fire_step_wait.choose(), random.uniform(1.8, 2.2)) - (time.time() - t_lit)
             if rest > 0:
                 time.sleep(rest)
+            # the game steps the character west off a new fire; east (or north/south) means
+            # the west is blocked - the next log there failed every time (it stood on its own
+            # earlier fire, Dec 11): change rows now, like a player would
+            if stepped and stepped[0] >= 0 and len(logs):
+                self.log.info(f"Stepped {('east' if stepped[0] > 0 else 'north/south')} off the fire "
+                              f"(west blocked): next row before the next log")
+                if self._selected(self._tinder):
+                    self.click_inv(self._tinder)  # put it down: the ground click must walk
+                    self._wait_selected(self._tinder, False, 0.5)
+                if not self._step_aside():
+                    self._go_line_start(len(logs))
+                self._settle()
             self.control.propose_break()
         self._last_used = None
         self.set_activity("working")
