@@ -98,6 +98,9 @@ class BotConfig(HabitsConfig):
     fire_line_check: IntParam = IntParam(8)            # free tiles wanted west of the start (fewer logs: that many)
     fire_flame_px: IntParam = IntParam(4)              # flame-coloured px around a tile = a fire there
     fire_asides: IntParam = IntParam(4)                # rows aside for one log before a new line start
+    # The character's own tile middle on the screen is this many px below PLAYER_PT (that
+    # point is its body; the fires of its row sat 9 px lower, Dec 11)
+    ground_dy: IntParam = IntParam(9)
     xp_drop_match: FloatParam = FloatParam(0.75)       # firemaking XP drop icon match (= the fire is lit)
     bank_tile: RGBParam = RGBParam(0, 255, 0)  # colour the launcher highlights the bankers in (bank mode)
     # Object Markers colour of bank booths (the launcher recolours every marked booth to it,
@@ -1230,6 +1233,11 @@ class BotExecutor(HumanMixin, Bot):
         if ev == "cant":
             self.log.info("Chat: can't light a fire here")
             return "cant"
+        if ev == "notlog":
+            self.log.info("Chat: nothing interesting happens - that slot isn't a log")
+            if self._selected(tinder):
+                self.click_inv(tinder)
+            return "notlog"
         if self._selected(tinder):
             self.click_inv(tinder)  # put it down for a clean next try
         return "missed"
@@ -1289,6 +1297,7 @@ class BotExecutor(HumanMixin, Bot):
 
     # ------------------------------------------------------------ chat (newest line)
     CANT_LIGHT = ("light a fire here", "cant light", "can't light")
+    NOTHING = ("nothing interesting",)  # the tinderbox used on something that isn't a log
     FIRE_CAUGHT = ("fire catches", "begin to burn")
     LIGHTING = ("attempt to light",)
 
@@ -1339,6 +1348,8 @@ class BotExecutor(HumanMixin, Bot):
         self.log.debug(f"Chat: {text!r}")
         if self._says(text, self.CANT_LIGHT):
             return "cant", now
+        if self._says(text, self.NOTHING):
+            return "notlog", now
         if self._says(text, self.FIRE_CAUGHT):
             return "caught", now
         if self._says(text, self.LIGHTING):
@@ -1503,7 +1514,9 @@ class BotExecutor(HumanMixin, Bot):
         for i in range(len(pts)):
             near = [float(np.hypot(*(pts[i] - pts[j]))) for j in range(len(pts)) if j != i]
             d = min(near) if near else 0
-            if 18 <= d <= 45:
+            # one tile at the home zoom ~29 px (camera fidgets change it +-20%); the diagonal
+            # neighbour of a fire in the next row (~41 px) once taught it 39 px
+            if 20 <= d <= 36:
                 ds.append(d)
         if len(ds) >= 2:
             seen = (getattr(self, "_tile_seen", []) + [float(np.median(ds))])[-9:]
@@ -1537,7 +1550,7 @@ class BotExecutor(HumanMixin, Bot):
         self._learn_tile_px(fires)
         e, so = self._axes(sc)
         tile = math.hypot(*e)
-        px, py = self.PLAYER_PT
+        px, py = self.PLAYER_PT[0], self.PLAYER_PT[1] + int(self.cfg.ground_dy.value)
         out = []
         for dy in dys:
             for dx in dxs:
@@ -1558,7 +1571,7 @@ class BotExecutor(HumanMixin, Bot):
         try:
             if max(abs(dx), abs(dy)) <= 2:
                 e, so = self._axes()
-                px, py = self.PLAYER_PT
+                px, py = self.PLAYER_PT[0], self.PLAYER_PT[1] + int(self.cfg.ground_dy.value)
                 cx, cy = px + dx * e[0] + dy * so[0], py + dx * e[1] + dy * so[1]
                 j = 0.22 * math.hypot(*e)
                 pt = (int(cx + random.gauss(0, j / 2)), int(cy + random.gauss(0, j / 2)))
@@ -1629,15 +1642,21 @@ class BotExecutor(HumanMixin, Bot):
         self._walk_rel(0, dy, "the next row")
         return True
 
+    def _logs(self, name: str) -> list[MatchResult]:
+        """Log slots, minus slots found not to be logs ("nothing interesting happens")."""
+        bad = getattr(self, "_not_logs", set())
+        return [m for m in self._inv(name) if self.inv_slot(m).bounding_box not in bad]
+
     def burn_logs(self) -> int:
         """Light every log in the inventory, one after another. The line starts on a fresh
         tile near where it stands (no fires toward the west on the screen); each fire moves
         the character one tile west; a blocked tile -> one row aside and carry on."""
         name = self.cfg.log_type.name
         burned = 0
+        self._not_logs = set()  # slots that turned out not to be logs this round
         self.set_activity("firemaking")
         self._settle()
-        self._go_line_start(len(self._inv(name)))
+        self._go_line_start(len(self._logs(name)))
         self._settle()
         logs = []
         for _ in range(28):
@@ -1645,9 +1664,9 @@ class BotExecutor(HumanMixin, Bot):
                 break
             # the log slots: looked up once, then the lit ones are taken off the list (a
             # full inventory search per log cost ~1 s); looked up again when it runs out
-            logs = [m for m in logs if not self._slot_empty(self.inv_slot(m))] if logs else self._inv(name)
+            logs = [m for m in logs if not self._slot_empty(self.inv_slot(m))] if logs else self._logs(name)
             if not logs:
-                logs = self._inv(name)
+                logs = self._logs(name)
             if not logs:
                 break
             # the tinderbox stays in its slot: find it once per run
@@ -1674,16 +1693,24 @@ class BotExecutor(HumanMixin, Bot):
                         lit = True
                         self.log.debug(f"Lit after {time.time() - t_fire:.1f}s")
                         break
-                    logs = self._inv(name)
+                    logs = self._logs(name)
                     if not logs:
                         break  # the log lies on the ground unlit; nothing left to light
                     self.log.info("No fire: using the tinderbox again")
+                    continue
+                if res == "notlog":
+                    # Dec 11: two misread slots took a minute of "can't light" + row changes
+                    bad = self.inv_slot(log).bounding_box
+                    self._not_logs = getattr(self, "_not_logs", set()) | {bad}
+                    logs = [m for m in logs if self.inv_slot(m).bounding_box != bad]
+                    if not logs:
+                        break
                     continue
                 if res == "missed":
                     misses += 1
                     if misses <= 3:
                         time.sleep(random.uniform(0.3, 0.7))
-                        logs = self._inv(name) or logs
+                        logs = self._logs(name) or logs
                         continue
                     misses = 0  # missed 3 times here: maybe the tile is the problem
                 # 'cant' (or many misses): a fire / object is on this tile
@@ -1696,7 +1723,7 @@ class BotExecutor(HumanMixin, Bot):
                     self._go_line_start(len(logs))
                 self._settle()
                 self.set_activity("firemaking")
-                logs = self._inv(name) or logs
+                logs = self._logs(name) or logs
             if lit:
                 used = self.inv_slot(log)
                 logs = [m for m in logs if self.inv_slot(m).bounding_box != used.bounding_box]
