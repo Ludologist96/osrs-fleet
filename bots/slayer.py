@@ -156,7 +156,7 @@ class BotConfig(HabitsConfig):
     # "Deprioritize menu hidden items"; the launcher sets it): a plain left-click on a pile
     # then takes a wanted item, not e.g. the raw chicken lying on top. Never dropped from the
     # inventory because of this list (that's junk_items).
-    ground_hide: StringListParam = StringListParam(["Raw chicken", "Raw beef", "Cowhide"])
+    ground_hide: StringListParam = StringListParam(["Raw chicken", "Egg", "Raw beef", "Cowhide"])
     # With moving_aim: monsters farther than this (px from the character) or at the top
     # edge of the view are only tried when nothing nearer is there - far ones are small and
     # slide fast on screen (Dec 11, chickens: 7 of 9 far attack clicks missed, near ones 0).
