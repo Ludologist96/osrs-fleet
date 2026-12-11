@@ -275,9 +275,15 @@ def bot_rl_settings(bot: str, cfg: dict, current: dict) -> dict:
     if val("loot", True):
         loot = list(val("loot_use") or []) + list(val("loot_keep") or [])
         hidden = [h.strip() for h in current.get("grounditems.hiddenItems", "").split(",") if h.strip()]
+        # junk that lies on the same piles (raw chicken, cowhide): hidden + "Deprioritize menu
+        # hidden items" pushes its Take below Walk here, so a left-click takes a wanted item
+        for h in val("ground_hide") or []:
+            if h.strip() and h.strip().lower() not in {x.lower() for x in hidden}:
+                hidden.append(h.strip())
         lower = {x.lower() for x in loot}
         want.update({
             "runelite.grounditemsplugin": "true",
+            "grounditems.deprioritizeHiddenItems": "true",
             "grounditems.highlightedItems": ", ".join(loot),
             "grounditems.hiddenItems": ", ".join(h for h in hidden if h.lower() not in lower),
             "grounditems.highlightTiles": "true",

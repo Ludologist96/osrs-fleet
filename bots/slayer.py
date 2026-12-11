@@ -147,6 +147,16 @@ class BotConfig(HabitsConfig):
     # mouse-over check (the rest check it first).
     quick_use_chance: FloatParam = FloatParam(0.40)
     quick_drop_chance: FloatParam = FloatParam(0.40)
+    # Igor's world click (Dec 2026, rolled out after the fisher and the woodcutter): attacks
+    # and pick-ups aim at the monster / pile while it moves on screen and are judged by the
+    # RESULT (fight bar shows / item in the inventory), clicked again when nothing happened.
+    # The old quick click (skip_hover_chance / quick_loot_chance) is not used then.
+    moving_aim: BooleanParam = BooleanParam(True)
+    # Ground items whose "Take" RuneLite pushes below "Walk here" (Ground Items: hidden +
+    # "Deprioritize menu hidden items"; the launcher sets it): a plain left-click on a pile
+    # then takes a wanted item, not e.g. the raw chicken lying on top. Never dropped from the
+    # inventory because of this list (that's junk_items).
+    ground_hide: StringListParam = StringListParam(["Raw chicken", "Raw beef", "Cowhide"])
 
 
 # Opponent Information health bar (RuneLite colours, drawn at ~90% opacity).
@@ -203,6 +213,7 @@ class BotExecutor(HumanMixin, Bot):
         self._hp_misses = 0
         self._last_hp: tuple[float, int] | None = None  # (time, %) of the last HP reading
         self._t_click = time.time()  # last attack click
+        self._killed_at_once = False  # attack() killed with the first hit (and looted)
 
     # ------------------------------------------------------------------
     def start(self):
@@ -286,8 +297,11 @@ class BotExecutor(HumanMixin, Bot):
         if self.kills:
             self.maybe_camera_fidget()
         self.set_activity("looking for a target")
+        self._killed_at_once = False
         if self.attack():
             self.no_target = 0
+            if self._killed_at_once:
+                return  # one-hit kill: already looted in attack()
             self.set_activity("fighting")
             # 1-2 s after the attack click: sometimes look at another window meanwhile
             wait = self._t_click + random.uniform(1.0, 2.0) - time.time()
@@ -623,6 +637,17 @@ class BotExecutor(HumanMixin, Bot):
             tried += 1
             # aim a bit inside the hull, not at its edge
             inner = m.scale_px(-max(2, min(m.width, m.height) // 5))
+            if self.cfg.moving_aim.value:
+                res = self._attack_world(m)
+                if res:
+                    return True
+                if res is None:
+                    continue  # gone / not in view: next monster, the spot is fine
+                cx, cy = m.get_center()
+                self.unreachable.append((time.time(), cx, cy))
+                self.log.info("Fight didn't start (someone else's, or unreachable, e.g. behind a fence); "
+                              "avoiding that spot for a while")
+                continue
             reach_before = self._chat_image()
             if random.random() < self.cfg.skip_hover_chance.value:
                 pt = inner.get_point_within()
@@ -650,11 +675,80 @@ class BotExecutor(HumanMixin, Bot):
         self.log.debug(f"Tried {tried} highlighted monsters, none attackable")
         return False
 
+    def _refind_target(self, p, radius: int = 70):
+        """The highlighted monster nearest to p on a fresh screenshot (it walks), or None."""
+        return self.box_near(self.find_targets(), p, radius)
+
+    def _world_attack_click(self, box: MatchResult) -> bool:
+        """One world click on a monster (followed while it walks; mouse-over only a glance)."""
+        inner = box.scale_px(-max(2, min(box.width, box.height) // 5))
+        if self.world_click(inner.get_point_within(), self._refind_target, ["attack"]):
+            self._t_click = time.time()
+            return True
+        return False
+
+    def _attack_world(self, m: MatchResult):
+        """Igor's click (Dec 2026) for attacks: world click on the monster, judged by the
+        RESULT - the Opponent Information bar shows the fight - not by the mouse-over.
+        Nothing after the character stopped = a misclick -> click again (once; before that
+        the chat is checked for "I can't reach that!"). Chickens can die from the first hit:
+        a bar that turned up already empty (none before the click) counts as a fight, and its
+        kill is looted at once. True = fighting / killed, False = clicked but no fight,
+        None = the monster was gone before any press."""
+        st = {"box": m, "reach": self._chat_image(), "n": 0, "pressed": 0,
+              "before": self.fight_state(), "instant": False, "fence": False}
+
+        def refind(p):
+            b = self._refind_target(p)
+            if b is not None:
+                st["box"] = b
+            return b
+
+        def do_click():
+            st["n"] += 1
+            if st["n"] > 1 and self._cant_reach_count() > self._reach_count(st["reach"]):
+                self.log.info("\"I can't reach that!\" - it's behind a fence")
+                st["fence"] = True
+                return False
+            b = refind(st["box"].get_center())
+            if b is None:
+                return False
+            if self._world_attack_click(b):
+                st["pressed"] += 1
+                return True
+            return False
+
+        def started():
+            s = self.fight_state()
+            if s == "fighting":
+                return True
+            if s == "dead" and st["before"] == "none" and st["pressed"]:
+                st["instant"] = True
+                return True
+            return False
+
+        ok = self.click_and_confirm(do_click, started, "Attack", tries=2, settle=1.5,
+                                    max_wait=float(self.cfg.attack_start_timeout.value))
+        if not ok:
+            return False if (st["pressed"] or st["fence"]) else None
+        self._fight_started()
+        if st["instant"]:
+            self._killed_at_once = True
+            self.log.info(f"Target down at once (one hit) - kills: {self.kills + 1}")
+            self._on_kill(time.time(), saw_death=False)
+            return True
+        self._after_attack(st["box"].scale_px(-max(2, min(st["box"].width, st["box"].height) // 5)))
+        return True
+
     def _after_attack(self, inner: MatchResult):
         """Fight started: rarely a misclick next to it and attack again; maybe a short pause."""
         avoid = lambda t: (t or "").strip().lower()[:3] in ("att", "tak", "pic")
         if self.maybe_misclick(inner.get_center(), avoid=avoid):
-            if self.hover_click(inner, self.attack_hover, tries=3):
+            if self.cfg.moving_aim.value:
+                b = self._refind_target(inner.get_center(), 90)
+                if b is not None and self._world_attack_click(b):
+                    self._wait_fight_start()
+            elif self.hover_click(inner, self.attack_hover, tries=3):
                 self._t_click = time.time()
                 self._wait_fight_start()
         self.micro_idle()
@@ -827,7 +921,11 @@ class BotExecutor(HumanMixin, Bot):
             time.sleep(random.uniform(0.08, 0.15))
             # sometimes drop at once; otherwise the mouse-over must show an item and must not
             # name one we want (e.g. "Bury Bones")
-            texts = ["?"] if random.random() < self.cfg.quick_drop_chance.value else self.client.get_hover_texts()
+            # an item that only showed up while looting (not a named junk item matched by its
+            # picture) is never dropped blind: a feather stack's number can hide its icon
+            blind_ok = why.get(id(r)) != "new while looting"
+            texts = ["?"] if blind_ok and random.random() < self.cfg.quick_drop_chance.value \
+                else self.client.get_hover_texts()
             if not any((t or "").strip() for t in texts):
                 # nothing under the mouse: an empty slot that looked used (a tooltip over it)
                 self.log.debug("Slot looks empty on mouse-over: not dropping")
@@ -980,30 +1078,52 @@ class BotExecutor(HumanMixin, Bot):
                 pts = self._pile_points(now, around=self._player_point(), radius=60)
             if not pts:
                 return
-            before_slots = self._free_slots()
-            before_items = self._count_items(names)
-            snap = self._inv_snap()
-            # first a plain click where the item should be (no mouse-over check)...
-            quick = self._instant_take(pts[0], before_slots, before_items, names, snap)
-            if quick == "ok":
-                self.looted += 1
-                self.count("loot")
-                self.log.info(f"Picked up loot with a quick click ({self.looted} so far)")
-                time.sleep(random.uniform(0.6, 0.8))  # a game tick: the taken item's highlight goes
-                continue
-            if quick:
-                # ...not taken (it walked onto the pile, or took something else): it now stands
-                # on/next to the pile - look there, then use the mouse-over
+            if self.cfg.moving_aim.value:
+                res = self._world_take(pts, names)
+                if res == "ok":
+                    self.looted += 1
+                    self.count("loot")
+                    self.log.info(f"Picked up loot ({self.looted} so far)")
+                    time.sleep(random.uniform(0.6, 0.8))  # a game tick: the taken item's highlight goes
+                    continue
+                # not taken (a monster on it, a wrong item, missed twice): the right-click menu
+                # lists everything on the tile - the reliable way (menu lines are read one by one)
                 time.sleep(random.uniform(0.3, 0.5))
-                before_slots = self._free_slots()
-                snap = self._inv_snap()
                 pts = self._pile_points(self._loot_mask(), around=self._player_point(), radius=70) or pts
-            if not self._take_from_points(pts, names):
-                pts2 = self._zoom_in_for_pile(pts)
-                if not pts2 or not self._take_from_points(pts2, names):
-                    self.log.info("Couldn't find a wanted item on the pile")
-                    self._zoom_back()
-                    return
+                before_slots = self._free_slots()
+                before_items = self._count_items(names)
+                snap = self._inv_snap()
+                if not self._menu_take(pts, names):
+                    pts2 = self._zoom_in_for_pile(pts)
+                    if not pts2 or not self._menu_take(pts2, names):
+                        self.log.info("Couldn't find a wanted item on the pile")
+                        self._zoom_back()
+                        return
+            else:
+                before_slots = self._free_slots()
+                before_items = self._count_items(names)
+                snap = self._inv_snap()
+                # first a plain click where the item should be (no mouse-over check)...
+                quick = self._instant_take(pts[0], before_slots, before_items, names, snap)
+                if quick == "ok":
+                    self.looted += 1
+                    self.count("loot")
+                    self.log.info(f"Picked up loot with a quick click ({self.looted} so far)")
+                    time.sleep(random.uniform(0.6, 0.8))  # a game tick: the taken item's highlight goes
+                    continue
+                if quick:
+                    # ...not taken (it walked onto the pile, or took something else): it now stands
+                    # on/next to the pile - look there, then use the mouse-over
+                    time.sleep(random.uniform(0.3, 0.5))
+                    before_slots = self._free_slots()
+                    snap = self._inv_snap()
+                    pts = self._pile_points(self._loot_mask(), around=self._player_point(), radius=70) or pts
+                if not self._take_from_points(pts, names):
+                    pts2 = self._zoom_in_for_pile(pts)
+                    if not pts2 or not self._take_from_points(pts2, names):
+                        self.log.info("Couldn't find a wanted item on the pile")
+                        self._zoom_back()
+                        return
             # wait until it lands in the inventory (walk there + pick up)
             deadline = time.time() + float(self.cfg.pickup_timeout.value)
             while time.time() < deadline and not self.terminate:
@@ -1051,17 +1171,98 @@ class BotExecutor(HumanMixin, Bot):
         if not new:
             new = after[len(slots_before):]  # slots fill in order: the new item is the next one
         # took the top item of the pile, not a wanted one: drop it again
+        self._drop_wrong(new)
+        return "wrong"
+
+    def _drop_wrong(self, slots: list[MatchResult]) -> None:
+        """A click on a pile took an item we don't want: shift-drop those slots again."""
         self._wrong_quick = getattr(self, "_wrong_quick", 0) + 1
-        self.log.info(f"Quick click took another item ({self._wrong_quick}x): dropping it")
+        self.log.info(f"Pick-up took another item ({self._wrong_quick}x): dropping it")
+        self.count("wrong_pickups")
         from core.input import keys as keyboard
         try:
             keyboard.press("shift")
-            for r in new:
+            for r in slots:
                 self.click_inv(r)
                 time.sleep(random.uniform(0.15, 0.3))
         finally:
             keyboard.release("shift")
-        return "wrong"
+
+    def _world_take(self, pts: list[tuple[int, int]], names: list[str]) -> str:
+        """Igor's click (Dec 2026) for loot: a world click on the pile (followed while the
+        view slides - the character may still be stepping), judged by the RESULT: the wanted
+        item in the inventory (new slot / stack grew). Nothing after the character stopped =
+        a misclick -> click again once. Ground Items pushes the junk's "Take" down
+        (ground_hide), so the left-click takes a wanted item; anything else new is left to
+        drop_junk (it checks before dropping). "ok" = something taken, "" = not taken."""
+        from core import inventory
+        self._open_inventory()
+        try:
+            slots0 = inventory.used_slots(self.client.get_screenshot())
+        except Exception:
+            slots0 = []
+        n0 = self._count_items(names)
+        snap = self._inv_snap()
+        st = {"p": pts[0], "res": ""}
+
+        def refind(p):
+            # the pile is where the lowest purple near p is (piles only slide with the view)
+            found = self._pile_points(self._loot_mask(), around=(int(p[0]), int(p[1])), radius=45)
+            if not found:
+                return None
+            x, y = found[0]
+            st["p"] = (x, y)
+            return MatchResult(x - 4, y - 3, x + 4, y + 3)
+
+        def do_click():
+            try:
+                if any(t.scale_px(4).contains(*st["p"]) for t in self.find_targets()):
+                    self.log.debug("A monster covers the loot: the menu instead")
+                    return False
+            except Exception:
+                return False
+            return self.world_click(st["p"], refind, ["take"])
+
+        def started():
+            if self._count_items(names) > n0 or self._stack_grew(snap, names):
+                st["res"] = "ok"
+                return True
+            try:
+                after = inventory.used_slots(self.client.get_screenshot())
+            except Exception:
+                return False
+            if len(after) > len(slots0):
+                # something new: usually the wanted item (a feather stack's number can hide
+                # its icon). Whether to keep it is drop_junk's job after the looting (it
+                # checks the item before dropping) - never drop it here on a guess
+                st["res"] = "new"
+                return True
+            return False
+
+        self.click_and_confirm(do_click, started, "Loot", tries=2, settle=1.2,
+                               max_wait=float(self.cfg.pickup_timeout.value))
+        if st["res"] == "new":
+            self.log.info("Loot click: a new item in the inventory (not recognised by its picture; "
+                          "kept unless drop_junk finds it unwanted)")
+            st["res"] = "ok"
+        return st["res"]
+
+    def _menu_take(self, pts: list[tuple[int, int]], names: list[str]) -> bool:
+        """Right-click on the pile and pick "Take <wanted item>" from the menu (read line
+        by line - reliable, unlike the mouse-over). A few spots of the pile at most."""
+        hovers = [f"Take {n}" for n in names]
+        order = [pts[0]] + random.sample(pts[1:4], min(2, len(pts[1:4])))
+        for x, y in order:
+            if self.terminate:
+                return False
+            self.client.move_to((x, y))
+            time.sleep(random.uniform(0.05, 0.12))
+            click(-1, -1, click_type=ClickType.RIGHT)
+            time.sleep(random.uniform(0.15, 0.3))
+            if self.menu_pick(hovers):
+                return True
+            self._close_menu()
+        return False
 
     def _zoom_in_for_pile(self, pts: list[tuple[int, int]]) -> list[tuple[int, int]]:
         """Items too small to hit: zoom in a little and look for the pile again
