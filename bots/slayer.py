@@ -157,6 +157,10 @@ class BotConfig(HabitsConfig):
     # then takes a wanted item, not e.g. the raw chicken lying on top. Never dropped from the
     # inventory because of this list (that's junk_items).
     ground_hide: StringListParam = StringListParam(["Raw chicken", "Raw beef", "Cowhide"])
+    # With moving_aim: monsters farther than this (px from the character) or at the top
+    # edge of the view are only tried when nothing nearer is there - far ones are small and
+    # slide fast on screen (Dec 11, chickens: 7 of 9 far attack clicks missed, near ones 0).
+    attack_max_px: IntParam = IntParam(190)
 
 
 # Opponent Information health bar (RuneLite colours, drawn at ~90% opacity).
@@ -627,6 +631,13 @@ class BotExecutor(HumanMixin, Bot):
             self.log.debug("No highlighted monster on screen")
             return False
         order = self._rank_targets(targets)
+        if self.cfg.moving_aim.value:
+            px, py = self._player_point()
+            lim = self.cfg.attack_max_px.value
+            near = [m for m in order if m.get_center()[1] >= 90 and
+                    ((m.get_center()[0] - px) ** 2 + (m.get_center()[1] - py) ** 2) ** 0.5 <= lim]
+            if near:
+                order = near + [m for m in order if m not in near]
         # mostly the best, sometimes the 2nd or 3rd - players don't always pick the same way
         if len(order) > 1 and random.random() < self.cfg.pick_other_chance.value:
             k = random.choice([1, 2] if len(order) > 2 else [1])
@@ -1538,12 +1549,26 @@ class BotExecutor(HumanMixin, Bot):
             for i, m in enumerate(left):
                 if self.terminate:
                     break
+                if self.cfg.moving_aim.value:
+                    # Igor's rule: judge by the result, not the mouse-over (it read '' 3 times
+                    # in a row on a bone, Dec 11) - click, then see whether the bone went
+                    self.click_inv(m)
+                    time.sleep(self.cfg.use_delay.choose())
+                    continue
                 if not self._hover_click_inv(m, wanted, tries=3):
                     self.log.debug("Inventory item's mouse-over didn't match; trying the next one")
                     continue
                 used += 1
                 if i < len(left) - 1:
                     time.sleep(self.cfg.use_delay.choose())
+            if left and self.cfg.moving_aim.value:
+                try:
+                    still = self.client.get_inv_items(names, min_confidence=0.85)
+                except Exception:
+                    still = left
+                used = max(0, len(items) - len(still))
+                if still:
+                    self.log.info(f"{len(still)} item(s) still there after clicking: next time")
         if used:
             self.count("buried" if any("bone" in n.lower() for n in names) else "used", used)
             self.log.info(f"Used {used} item(s) ({', '.join(names)})")
