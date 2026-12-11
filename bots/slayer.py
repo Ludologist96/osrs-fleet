@@ -1068,10 +1068,18 @@ class BotExecutor(HumanMixin, Bot):
             # is "new". Look for that outline below the name in the whole picture and aim at
             # the tile's middle - clicks under the name alone hit the ground (3 of 63 worked).
             if full is not None:
-                below = self._pile_points(full, around=(vx, ymax + 22), radius=32)
-                if below and getattr(self, "_pile_kind", "") != "name label":
-                    self.log.debug(f"Pile: name label at ({vx},{ymax}), its tile outline below it")
-                    return below
+                # the outline is a closed shape just under the name: the middle of the purple
+                # below the name is the tile's middle, whatever the camera turn (re-sorting it
+                # into diamond/square tripped over the parts the character hides)
+                fy, fx = np.nonzero(full[ymax + 3:ymax + 55, max(0, vx - 45):vx + 45])
+                if len(fy) >= 20 and fx.max() - fx.min() >= 14 and fy.max() - fy.min() >= 8:
+                    cx = max(0, vx - 45) + (int(fx.min()) + int(fx.max())) // 2
+                    cy = ymax + 3 + (int(fy.min()) + int(fy.max())) // 2
+                    for dx, dy in ((0, 0), (0, 3), (0, -3), (-5, 0), (5, 0), (0, 6)):
+                        pts.append((cx + dx + random.randint(-1, 1), cy + dy))
+                    self._pile_kind = "label + tile below"
+                    self.log.debug(f"Pile (name label at ({vx},{ymax}), tile below it): middle ({cx},{cy})")
+                    return pts
             for k, dx in ((2, 0), (5, 0), (-2, 0), (8, 0), (3, -7), (3, 7), (11, 0)):
                 pts.append((vx + dx + random.randint(-2, 2), ymax + k))
             kind = "name label"
