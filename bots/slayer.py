@@ -995,6 +995,18 @@ class BotExecutor(HumanMixin, Bot):
         """Ground Items highlight (tile outlines + item names) as a pixel mask."""
         return hue_mask(self.client.get_filtered_screenshot(), self.cfg.loot_color.value)
 
+    @staticmethod
+    def _square_edges(rows) -> bool:
+        """A flat bottom edge (15+ px wide, mostly filled) near the lowest purple and a top
+        edge of about the same width a tile above it: a square tile outline whose sides are
+        hidden."""
+        b = max(range(3), key=lambda i: rows[i][1])
+        w0, f0 = rows[b][1], rows[b][2]
+        if w0 < 15 or f0 < 0.6:
+            return False
+        return any(fill > 0.6 and 0.6 * w0 <= ext <= 1.5 * w0
+                   for k, ext, fill, _, _ in rows[b + 6:b + 40])
+
     def _pile_points(self, mask: np.ndarray, around: tuple[int, int] | None = None,
                      radius: int = 80, full: np.ndarray | None = None) -> list[tuple[int, int]]:
         """Where to point the mouse to find the items of one pile.
@@ -1052,13 +1064,16 @@ class BotExecutor(HumanMixin, Bot):
             for k in (4, 8, 13, 18, 24):
                 pts.append((vx + random.randint(-2, 2), ymax - k))
             kind = f"diamond tile, middle {kc} px up"
-        elif hollow:
-            # square-ish tile (camera facing along the grid): flat bottom edge; find the top edge
-            w0 = rows[0][1]
-            cx = (rows[0][3] + rows[0][4]) // 2
-            top = next((k for k, ext, fill, _, _ in rows[4:] if fill > 0.6 and ext >= 0.6 * w0), None)
-            h = top if top else int(w0 * 0.6)
-            cy = ymax - h // 2
+        elif hollow or self._square_edges(rows):
+            # square-ish tile (camera facing along the grid): flat bottom edge; find the top edge.
+            # The sides may be hidden (the character/a chicken stands on the pile: sides read
+            # 2 px wide, Dec 11 - 60 such piles were taken for bare name labels and missed)
+            b = max(range(3), key=lambda i: rows[i][1])
+            w0 = rows[b][1]
+            cx = (rows[b][3] + rows[b][4]) // 2
+            top = next((k for k, ext, fill, _, _ in rows[b + 4:] if fill > 0.6 and ext >= 0.6 * w0), None)
+            h = (top - b) if top else int(w0 * 0.6)
+            cy = ymax - b - h // 2
             for dx, dy in ((0, 0), (0, -3), (0, 3), (-5, 0), (5, 0), (0, -6), (0, 6)):
                 pts.append((cx + dx + random.randint(-1, 1), cy + dy))
             kind = f"square tile h={h}"
