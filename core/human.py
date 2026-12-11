@@ -986,7 +986,11 @@ class HumanMixin:
                 return False
         t_press = time.time()
         click(-1, -1, click_type=ClickType.RIGHT if right else ClickType.LEFT)
-        if double and not right:
+        # double clicks only on still targets: on a moving one (a walking chicken, a spot
+        # sliding while the character runs) the second press lands on the ground a moment
+        # later = "Walk here", which cancelled the attack (Dec 11: ~half the chicken attacks
+        # needed a second click)
+        if double and not right and not moving:
             self.double_press()
         if moving:
             self._learn_lag(refind, final, (vx, vy), t_last, t_press)
